@@ -5,6 +5,7 @@
     prefixwise task       record a task outcome (success / failure)
     prefixwise request    show one request's verdict by request id
     prefixwise explain    offline: why does the cache miss between requests?
+    prefixwise inspect    offline: what a trace file holds, and what it supports saying
     prefixwise fixes      which fixes would save the most, from your own ledger
     prefixwise prices     the dated price table used for dollar costs
     prefixwise keys       scoped keys for serve and collect: new, list, revoke
@@ -1327,6 +1328,24 @@ def cmd_explain(args) -> int:
     return fail
 
 
+def cmd_inspect(args) -> int:
+    """Read one trace file (a ledger export or OTLP JSON), read-only: its calls, how they connect, and what it
+    supports saying about cache misses. An abstention is an answer (exit 0); a file it cannot read is exit 2."""
+    from .trace_file import MAX_BYTES, MAX_RECORDS, TraceFileError, inspect_file, render
+
+    for flag, value in (("--max-bytes", args.max_bytes), ("--max-records", args.max_records)):
+        if value is not None and value < 1:
+            print(f"prefixwise: {flag} takes a number above zero", file=sys.stderr)
+            return 2
+    try:
+        report = inspect_file(args.path, args.max_bytes or MAX_BYTES, args.max_records or MAX_RECORDS)
+    except TraceFileError as exc:
+        print(f"prefixwise: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2) if args.json else render(report))
+    return 0
+
+
 # -- parser -----------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1657,13 +1676,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fail-on-waste", action="store_true",
                    help="exit 2 if any turn is classified as waste (for CI gates on prompt changes)")
     p.set_defaults(func=cmd_explain)
+
+    p = sub.add_parser("inspect", help="offline: what a trace file holds, and what it supports saying about "
+                                       "cache misses",
+                       description="Read one trace file offline: the calls in it, how they connect by parent "
+                                   "links, and whether it supports a cache-miss review, observation only, or "
+                                   "neither. The file is a Prefixwise ledger as JSON Lines (prefixwise export, or "
+                                   "a --sink file) or OpenTelemetry traces as OTLP JSON. Nothing is written or "
+                                   "sent, and no id, name or text from the file is printed.")
+    p.add_argument("path", metavar="PATH", help="a ledger export (JSON Lines), or OTLP JSON: one "
+                                                '{"resourceSpans": [...]} object, or one per line')
+    p.add_argument("--json", action="store_true", help="the answer as JSON on stdout")
+    p.add_argument("--max-bytes", type=int, metavar="N",
+                   help="refuse a larger file (default 8388608, 8 MiB: the file is read whole)")
+    p.add_argument("--max-records", type=int, metavar="N", help="refuse a file with more rows or spans (default 20000)")
+    p.set_defaults(func=cmd_inspect)
     _order_commands(sub)
     return ap
 
 
 # The order `prefixwise --help` lists the commands in: what a new user reaches for first, the
 # collector (for a fleet) last. A command missing from here keeps its place after these.
-COMMAND_ORDER = ("demo", "run", "import", "serve", "report", "fixes", "check", "explain", "prices", "request",
+COMMAND_ORDER = ("demo", "run", "import", "serve", "report", "fixes", "check", "explain", "inspect", "prices", "request",
                  "export", "task", "prune", "collect", "keys")
 
 
