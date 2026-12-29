@@ -37,8 +37,8 @@ FIX_PLAIN = {
 # Misses that no change to the prompt fixes, with where to look instead. Worth raising above no change needed only
 # when they are a real part of the traffic.
 _OUTSIDE = {
-    "evicted": "Give the engine more memory for its cache, or a place to offload it, and rerun.",
-    "routing_miss": "Check how requests are routed: the same conversation should reach the same cache.",
+    "evicted": "Check for cache removals and memory pressure before changing cache capacity.",
+    "routing_miss": "Check where each turn went. Test session affinity under load before changing routing.",
 }
 _OUTSIDE_SHARE = 0.1
 

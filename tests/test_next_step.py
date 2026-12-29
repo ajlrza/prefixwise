@@ -10,8 +10,9 @@ from html import unescape
 
 import pytest
 
+from prefixwise import metrics
 from prefixwise.cli import main
-from prefixwise.findings import findings
+from prefixwise.findings import findings, render
 from prefixwise.html_report import render as render_html
 from prefixwise.ledger import Ledger, LedgerEntry
 from prefixwise.next_step import (CHANGE, NONE_NEEDED, NOT_DETERMINED, NOT_PRESENT, STILL_PRESENT, TEST, ReportError,
@@ -439,3 +440,44 @@ def test_the_demo_ends_with_the_check_and_no_action_needed(tmp_path, capsys):
     assert "Workload match: unknown" in after and "No change needed." in after
     assert "the demo itself sent the same nine scripted turns twice" in after
     assert load_report(str(tmp_path / "d" / "before.json"))["summary"]["requests"] == 9
+
+
+@pytest.mark.parametrize("cause", ["routing_miss", "evicted"])
+def test_report_keeps_the_evidence_for_routing_and_eviction(tmp_path, cause):
+    rows = [_row(cause, at=1, evidence="inferred: before the window"),
+            _row(cause, at=2, evidence="confirmed: worker-61"),
+            _row(cause, at=3, evidence="inferred: no events; confirmed: not a leading tag"),
+            _row(cause, at=4, evidence=None),
+            _row(cause, at=5, evidence="confirmed: failed", error="http_500"),
+            _row(cause, at=6, evidence="confirmed: outside")]
+    led = _ledger(tmp_path / "l.db", rows)
+    f = findings(led, since=2, until=6)
+    item, = f["expected"]
+    assert item["requests"] == 3
+    assert item["evidence_tiers"] == {"confirmed": 1, "inferred": 1, "unmarked": 1}
+    assert "worker-61" not in json.dumps(f)
+    for text in (f["first"]["what"], render(f), render_html(led, since=2, until=6)):
+        assert "1 confirmed, 1 inferred, 1 unmarked" in text
+        assert "memory full" not in text and "reached a machine" not in text
+    assert f["summary"]["avoidable_tokens"] == 0
+
+
+@pytest.mark.parametrize("cause", ["routing_miss", "evicted"])
+def test_inference_calls_for_a_check_not_a_change(tmp_path, cause):
+    f = _found(tmp_path, [_row(cause, evidence="inferred: prefix unchanged")])
+    assert f["first"]["status"] == TEST
+    assert "1 inferred" in f["first"]["what"]
+    assert f["first"]["fix"].startswith("Check ")
+
+
+def test_only_leading_tags_on_placement_causes_count(tmp_path):
+    rows = [_row("ttl_expired", evidence="inferred: late"), _row("none", evidence="confirmed: unrelated"),
+            _row("evicted", at=2, evidence="Confirmed: other format"),
+            _row("evicted", at=3, evidence="x" * 100000 + "confirmed: later"),
+            _row("evicted", at=4, evidence="inferred: twice; inferred: twice")]
+    led = _ledger(tmp_path / "l.db", rows)
+    counts, = metrics.query(led, ["placement_confirmed", "placement_inferred"])
+    assert counts == {"placement_confirmed": 0, "placement_inferred": 1}
+    by_cause = {item["cause"]: item for item in findings(led)["expected"]}
+    assert "evidence_tiers" not in by_cause["ttl_expired"]
+    assert by_cause["evicted"]["evidence_tiers"]["unmarked"] == 2
