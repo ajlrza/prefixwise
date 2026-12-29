@@ -227,8 +227,9 @@ prefixwise serve --upstream http://router:8080 --engine vllm \
     not have it), and the cache that served the previous turn still holds **that same block**
     (same hash: vLLM's block hashes are comparable across replicas of one model by default):
     **`routing_miss`, confirmed** ("served by rank 1,
-    while rank 0 ... still held the prefix"). The prefix was cached, on the other replica; route
-    each session to one cache (the routers' session affinity: `x-session-id` for llm-d, the SGLang
+    while rank 0 ... still held the block where this read stopped"). Earlier blocks can already
+    be gone. This does not show how much the other replica would have served. Test session
+    affinity under load before changing routing (the routers' session keys: `x-session-id` for llm-d, the SGLang
     router and AIBrix, `x-dynamo-session-id` for Dynamo, `--session-key` for production-stack);
   - anything else: no engine claim (`unknown`, saying that an eviction and a request sent to
     another cache look the same). That covers a request no cache reported (shorter than a block),

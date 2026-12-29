@@ -50,6 +50,8 @@
 
 **Fixed:**
 
+- **Confirmed routing misses** (#441). The evidence names the block the previous cache still held where the read stopped. It used to say the prefix was resident even when an earlier block was gone. The verdict and block count are unchanged.
+
 - **`import claude-code` blamed an effort change on Opus 5.6, Sonnet 5.6 and Fable 5.2:** a miss after a change of effort was named `param_rendered` on these models, but Claude Code's prompt-caching page says effort changes can keep the cache on Fable 5.1 and later, Opus 5.5 and later, Sonnet 5.5 and later, and Haiku 5.5. Only the 5.5 models and Fable 5.1 were listed. Such a miss now reads as on those: unexplained by the log, not caused by the effort change. The page lists setups where an effort change still loses the cache (Bedrock, Google Cloud or a Claude apps gateway before Claude Code 2.1.347, experimental betas off, a HIPAA configuration); there the effort change is no longer named on these models (#408). Claude Code rows now carry `classifier_version` `log-4`; rows imported before keep their verdicts, and `import claude-code` counts them and says how to have them classified again (a new ledger).
 
 - **Gemini Helium's misses were not judged:** its id (`gemini-helium`) names no version, so a turn that read nothing was `unknown` ("names no Gemini version"), and prompts of 2,048 to 4,095 tokens were held to a lower minimum than Google lists. It is now judged by the Gemini 4 cache rules: implicit caching, a 4,096-token minimum, and the 2,050-token tail a short turn processes again. Google's caching page (read 2026-12-24) lists Helium among the Gemini 4 models at 4,096; it states the tail for "Gemini 4", so that part is an inference, not measured (#170).

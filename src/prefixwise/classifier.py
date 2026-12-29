@@ -1066,8 +1066,8 @@ def classify(prev: RequestSnapshot | None, curr: RequestSnapshot,
         before, now, held = curr.routed
         return Classification(MissCause.ROUTING_MISS, None,
                               f"confirmed: served by {now}, while {before}, which served this session's previous "
-                              f"request, still held the prefix ({held} of its blocks resident; KV events). "
-                              "Route each session to the same cache",
+                              f"request, still held the block where this read stopped ({held} prior blocks "
+                              "resident; KV events). Test session affinity under load before changing routing",
                               secondary, native_reason)
 
     if unknown_minimum(curr) and 0 < curr.prompt_tokens < OPENAI_MIN_PREFIX:
