@@ -357,15 +357,18 @@ class EngineEvents:
 
     def _settle(self, asked: float | None = None, end: float | None = None) -> bool:
         """Wait until the stream has caught up with `asked` (default now): a batch stamped
-        later was read (busy engine), or the socket was found empty (idle engine). False if
-        that did not happen by `end` (default settle_seconds from now)."""
+        later was read (busy engine), or the socket was found empty later (idle engine).
+        Strictly later: the clock can give one reading twice (it steps in microseconds; in
+        15.6 ms on Windows before Python 3.13), and what was seen at the reading `asked` got
+        may have come before it, with a removal in between still unread. False if that did
+        not happen by `end` (default settle_seconds from now)."""
         if self._thread is None:
             return True
         asked = time.time() if asked is None else asked
         end = asked + self.settle_seconds if end is None else end
         while True:
             offset = self._clock_offset or 0.0
-            if self._drained_at >= asked or self._latest_ts + offset >= asked:
+            if self._drained_at > asked or self._latest_ts + offset > asked:
                 return True
             if time.time() >= end:
                 return False
