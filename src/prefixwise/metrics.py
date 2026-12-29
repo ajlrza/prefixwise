@@ -14,6 +14,8 @@ Rules:
 
 from __future__ import annotations
 
+import math
+import sys
 from dataclasses import asdict, dataclass
 
 OK = "error IS NULL"
@@ -187,10 +189,16 @@ def _interpolate(got: dict | None, q: float) -> float | None:
 # Same ledger-wide task identity for the resolved subset and the coverage audit.
 _TASK_COUNTS = """COUNT(DISTINCT CASE WHEN t.success = 1 THEN t.task_id END),
                   COUNT(DISTINCT t.task_id)"""
+_TASK_COST = f"CASE WHEN cost BETWEEN 0 AND {sys.float_info.max} THEN cost END"
 
 
 def _cost_per_success(cost, successful, priced, requests):
-    return (cost or 0) / successful if successful and priced == requests else None
+    if not successful or priced != requests:
+        return None
+    # query() counts only verdicts: an empty set costs zero, a missing sum does not.
+    if requests == 0:
+        return 0.0
+    return cost / successful if cost is not None and math.isfinite(cost) else None
 
 
 def outcomes(ledger, since: float | None = None, until: float | None = None) -> dict:
@@ -200,9 +208,6 @@ def outcomes(ledger, since: float | None = None, until: float | None = None) -> 
     Count a task once across sessions and providers. A failed call may still have
     been billed, so unlike a failed task it prevents a whole-selection estimate.
     """
-    import math
-    import sys
-
     if any(v is not None and not math.isfinite(v) for v in (since, until)):
         raise ValueError("time bounds must be finite")
     if since is not None and until is not None and since >= until:
@@ -227,7 +232,7 @@ def outcomes(ledger, since: float | None = None, until: float | None = None) -> 
                        COUNT(DISTINCT CASE WHEN s.owners > 1 THEN e.task_id END),
                        COUNT(*) - COUNT(e.task_id), {sums}
                 FROM (SELECT NULLIF(task_id, '') AS task_id, error,
-                             CASE WHEN cost BETWEEN 0 AND {sys.float_info.max} THEN cost END AS cost
+                             {_TASK_COST} AS cost
                       FROM entries{where}) e
                 LEFT JOIN scope s ON s.task_id = e.task_id
                 LEFT JOIN tasks t ON t.task_id = e.task_id AND t.success IN (0, 1)""",
@@ -242,7 +247,8 @@ def outcomes(ledger, since: float | None = None, until: float | None = None) -> 
                                 "requests_failed", "requests_unpriced") if result[key]]
     if not successful:
         blockers.append("no_success")
-    if cost is not None and not math.isfinite(cost):
+    # SQLite may return NULL or infinity for an overflowing SUM.
+    if priced and (cost is None or not math.isfinite(cost)):
         cost = None
         blockers.append("cost_overflow")
     result["priced_cost_usd"] = cost
@@ -289,7 +295,7 @@ def query(ledger, metrics=None, by: str | None = None, filters: dict | None = No
                                {_TASK_COUNTS}, SUM(e.ok),
                                SUM(CASE WHEN e.ok AND e.cost IS NOT NULL THEN 1 ELSE 0 END),
                                SUM(CASE WHEN e.ok THEN e.cost END)
-                        FROM (SELECT {key} AS k, prompt_tokens, completion_tokens, cost, task_id,
+                        FROM (SELECT {key} AS k, prompt_tokens, completion_tokens, {_TASK_COST} AS cost, task_id,
                                      ({OK}) AS ok FROM entries{where}) e
                         JOIN tasks t ON e.task_id = t.task_id GROUP BY e.k""", args):
                 task_rows[k] = {"tasks_resolved": resolved, "tasks_successful": ok,
@@ -323,6 +329,8 @@ def query(ledger, metrics=None, by: str | None = None, filters: dict | None = No
                 row[n] = task_rows.get(k, {}).get(n, 0 if n.startswith("tasks_") else None)
             else:
                 row[n] = vals.get(n)
+            if isinstance(row[n], float) and not math.isfinite(row[n]):
+                row[n] = None
         out.append(row)
     if order:
         desc, field = order.startswith("-"), order.lstrip("-")

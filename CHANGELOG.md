@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `outcomes` withholds cost per successful task on an overflowing total, including when SQLite returns NULL instead of infinity. The resolved-subset query also withholds non-finite results.
+
 - `prefixwise import gateway` can summarize a single block-hash trace without a ledger. It reports shared prefixes in blocks and cache reads only where counted, not causes or savings (#447).
 
 **Before you upgrade** (from 0.19.0):

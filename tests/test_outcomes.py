@@ -72,6 +72,37 @@ def test_empty_zero_success_and_free_are_distinct():
     assert metrics.outcomes(led)["blockers"] == ["no_success"]
     led.set_task_outcome("a", True)
     assert metrics.outcomes(led)["cost_per_successful_task_usd"] == 0
+    assert metrics.summary(led)["cost_per_successful_task_usd"] == 0
+
+
+@pytest.mark.parametrize("total", [None, float("inf"), float("nan")])
+def test_unavailable_sum_with_full_price_coverage(total):
+    led = Ledger()
+    add(led, "a", 5e307)
+    add(led, "a", 5e307)
+    led.set_task_outcome("a", True)
+    # SQLite versions differ on overflow. Substitute only the cost sum at the
+    # reader boundary so each result is exercised with real coverage counts.
+    with led.reader() as conn:
+        conn.row_factory = lambda cursor, row: tuple(total if v == 1e308 else v for v in row)
+    r = metrics.outcomes(led)
+    assert r["requests_priced"] == 2 and r["blockers"] == ["cost_overflow"]
+    assert r["priced_cost_usd"] is r["cost_per_successful_task_usd"] is None
+    s = metrics.summary(led)
+    assert s["requests_priced"] == 2 and s["tasks_successful"] == 1
+    assert s["cost_per_successful_task_usd"] is s["cost_usd"] is None
+    json.dumps([s, r], allow_nan=False)
+
+
+@pytest.mark.parametrize("missing", [None, -1])
+def test_unusable_price_cannot_cancel_a_measured_cost(missing):
+    led = Ledger()
+    add(led, "a", 1)
+    add(led, "a", missing)
+    led.set_task_outcome("a", True)
+    r = metrics.outcomes(led)
+    assert r["priced_cost_usd"] == 1 and r["blockers"] == ["requests_unpriced"]
+    assert metrics.summary(led)["cost_per_successful_task_usd"] is None
 
 
 def test_half_open_window_checks_both_edges_even_for_failed_calls():
@@ -100,6 +131,9 @@ def test_unusable_prices_or_sum_are_not_zero(cost):
     json.dumps(r, allow_nan=False)
     assert r["priced_cost_usd"] is r["cost_per_successful_task_usd"] is None
     assert r["blockers"] == (["cost_overflow"] if cost == 1e308 else ["requests_unpriced"])
+    s = metrics.summary(led)
+    assert s["cost_per_successful_task_usd"] is None
+    json.dumps(s, allow_nan=False)
 
 
 def test_failed_call_is_not_a_free_success(tmp_path, capsys):
