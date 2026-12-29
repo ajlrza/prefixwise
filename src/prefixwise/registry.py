@@ -6,6 +6,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import accelerator, execution, generation, repeated, trace_file as trace
+from .durations import duration
 from .trace_file import TraceFileError, _regular
 
 _APP = re.compile(r"[a-z][a-z0-9-]{0,62}")
@@ -102,7 +103,7 @@ def _register(registry, app, lines):
             raise
 
 
-def _load(registry, app):
+def _load(registry, app, *, show_tool_names):
     _check_app(app, "--app")
     with _directory(registry) as root:
         if app not in set(_apps(root)):
@@ -114,11 +115,11 @@ def _load(registry, app):
                 raw = trace._read_regular(_FILE, dir_fd=folder)
             except OSError:
                 raise TraceFileError("cannot read trace.jsonl; register a finished regular file without links") from None
-    return trace.load_bytes(raw)
+    return trace.load_bytes(raw, show_tool_names=show_tool_names)
 
 
 def app_report(registry: str | os.PathLike, app: str, view: str = "observe", *,
-               gpu_csv: str | os.PathLike | None = None) -> dict:
+               gpu_csv: str | os.PathLike | None = None, show_tool_names: bool = False) -> dict:
     """Read one export. Return the same data as describe, doctor, observe or diagnose --json.
 
     TraceFileError for a bad registration or unreadable input. An abstention is a valid result.
@@ -127,7 +128,9 @@ def app_report(registry: str | os.PathLike, app: str, view: str = "observe", *,
         raise ValueError("unknown app view")
     if gpu_csv is not None and view not in ("observe", "diagnose"):
         raise TraceFileError("--gpu-csv requires observe or diagnose")
-    loaded = _load(registry, app)
+    if show_tool_names and view != "diagnose":
+        raise TraceFileError("--show-tool-names requires diagnose")
+    loaded = _load(registry, app, show_tool_names=show_tool_names)
     review, usage = trace.review_with_usage(loaded)
     graph = trace.graph(loaded)
     requests = review["requests"]
@@ -139,7 +142,7 @@ def app_report(registry: str | os.PathLike, app: str, view: str = "observe", *,
         if review["status"] == trace.REVIEW:
             notes.append("Verdicts mark tokens avoidable. Run diagnose to see the causes and what to test.")
         return dict(report, status=review["status"], notes=notes, measured=usage["measured"])
-    measurements = execution.analyze(loaded)
+    measurements = execution.analyze(loaded, include_agent_findings=view == "diagnose")
     if gpu_csv is not None:
         measurements["accelerator"] = accelerator.summarize(gpu_csv)
     if view == "observe":
@@ -148,8 +151,8 @@ def app_report(registry: str | os.PathLike, app: str, view: str = "observe", *,
     return {"app": app, "source": loaded["source"], "graph": graph, "review": review, **measurements}
 
 
-def _ms(ns):
-    return f"{ns / 1_000_000:.4g} ms"
+def _time(ns):
+    return duration(ns, minutes=True)
 
 
 def _measurements(report, verbose):
@@ -166,11 +169,11 @@ def _measurements(report, verbose):
                f"{trace._n(w['model_calls'], 'model operation')} (not deduplicated).")
     for op, count in sorted(w["operations"].items(), key=lambda item: -item[1]):
         t = report["latency"]["operations"][op]
-        timing = "latency unknown"
+        timing = "no successful calls to time" if t["failed"] == count else "latency unknown"
         if t["samples"]:
-            timing = f"p50 {_ms(t['p50'])}, p95 {_ms(t['p95'])}"
+            timing = f"p50 {_time(t['p50'])}, p95 {_time(t['p95'])}"
             if verbose:
-                timing += f", p99 {_ms(t['p99'])}"
+                timing += f", p99 {_time(t['p99'])}"
         yield f"  {op}: {count:,}; {timing} ({t['samples']:,} timed)"
         if t["samples"] != count:
             yield f"    Left out: {t['missing']:,} missing, {t['invalid']:,} invalid, {t['failed']:,} failed."
@@ -180,7 +183,7 @@ def _measurements(report, verbose):
         yield (f"Reported correct: {grades['true']:,} of {trace._n(grades['graded'], 'graded embedding span')} "
                f"({grades['records']:,} total). Spans may repeat; not task success.")
     if cpu := observed.get("process_cpu_ns"):
-        yield (f"Process CPU: p50 {_ms(cpu['p50'])}, p95 {_ms(cpu['p95'])} "
+        yield (f"Process CPU: p50 {_time(cpu['p50'])}, p95 {_time(cpu['p95'])} "
                f"({cpu['samples']:,} of {trace._n(cpu['server_roots'], 'server root')}). Can exceed wall time.")
     if pricing := observed.get("pricing"):
         yield f"Recorded cost on {pricing['priced']:,} of {trace._n(pricing['eligible'], 'eligible cache-review call')}."
@@ -224,7 +227,7 @@ def _measurements(report, verbose):
                    f"({reply['requests']:,} replies in {trace._n(reply['groups'], 'group')}). Not a speedup estimate.")
     if verbose:
         yield (f"  Peak simultaneous siblings: {e['peak_siblings']:,}; "
-               f"p95 time covered by children per comparable group: {_ms(e['union_ns']['p95'])}.")
+               f"p95 time covered by children per comparable group: {_time(e['union_ns']['p95'])}.")
         if reply := e["reply_exposure"]:
             yield (f"  Child time weighted by outstanding replies: {reply['overlap_ns']:,} of "
                    f"{reply['reply_ns']:,} request-ns ({reply['requests']:,} replies in {reply['groups']:,} groups).")

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [Diagnose a slow agent run offline](README.md#diagnose-a-slow-agent-run-offline-unreleased). `diagnose` reports failed-call occupancy, consecutive tool calls and concentrated output in OTLP exports, even without cache verdicts. Tool names are hidden unless you request `--show-tool-names`. Timing labels use readable units; JSON keeps nanoseconds.
+
 - `outcomes` withholds cost per successful task on an overflowing total, including when SQLite returns NULL instead of infinity. The resolved-subset query also withholds non-finite results.
 
 - `prefixwise import gateway` can summarize a single block-hash trace without a ledger. It reports shared prefixes in blocks and cache reads only where counted, not causes or savings (#447).

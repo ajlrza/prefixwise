@@ -8,7 +8,7 @@ spans need not represent simultaneous work on a server.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from heapq import heappop, heappush
 
@@ -75,26 +75,41 @@ class _Group:
     exposure: tuple[int, int] | None
 
 
-def _measure(parent: dict, children: list[dict], operation: str) -> _Group | None:
-    # Never drop just one failed, incomplete or instantaneous interval: doing so
-    # could turn overlapping siblings into an apparently serial group.
+def _union_ns(intervals: Iterable[tuple[int, int]]) -> int:
+    """Occupied time across (start, duration) pairs in ascending start order."""
+    union = right = 0
+    for start, duration in intervals:
+        end = start + duration
+        union += max(0, end - max(right, start))
+        right = max(right, end)
+    return union
+
+
+def _ordered_children(parent: dict, children: list[dict]) -> list[dict]:
+    """Do not silently drop an incomplete interval and infer a serial group."""
     for row in (parent, *children):
         duration = row.get("duration_ns")
-        if (row["failed"] or row["dropped"] or row.get("timing_invalid") or
-                type(duration) is not int or duration <= 0):
-            return None
-    limit = parent["duration_ns"]
-    intervals = []
+        if row["dropped"] or row.get("timing_invalid") or type(duration) is not int or duration <= 0:
+            return []
     for row in children:
-        start, duration = row.get("siblings_start_ns"), row["duration_ns"]
-        if type(start) is not int or start < 0 or start + duration > limit:
-            return None
-        intervals.append((start, duration, row.get("reply_ns")))
-    intervals.sort(key=lambda item: item[0])
+        start = row.get("siblings_start_ns")
+        if type(start) is not int or start < 0 or start + row["duration_ns"] > parent["duration_ns"]:
+            return []
+    return sorted(children, key=lambda r: r["siblings_start_ns"])
+
+
+def _measure(parent: dict, children: list[dict], operation: str) -> _Group | None:
+    if parent["failed"] or any(row["failed"] for row in children):
+        return None
+    ordered = _ordered_children(parent, children)
+    if not ordered:
+        return None
+    limit = parent["duration_ns"]
+    intervals = [(row["siblings_start_ns"], row["duration_ns"], row.get("reply_ns")) for row in ordered]
 
     # Half-open intervals: a finish at the next start does not overlap it.
     ends = []
-    peak = union = right = components = 0
+    peak = components = 0
     simultaneous = False
     last = None
     for start, duration, _ in intervals:
@@ -107,8 +122,7 @@ def _measure(parent: dict, children: list[dict], operation: str) -> _Group | Non
         peak = max(peak, len(ends))
         simultaneous |= start == last
         last = start
-        union += max(0, end - max(right, start))
-        right = max(right, end)
+    union = _union_ns((start, duration) for start, duration, _ in intervals)
     shape = "serial" if peak == 1 else "overlap" if components == 1 else "mixed"
     exposure = reply_exposure(limit, intervals) if operation in _OPERATIONS and shape == "serial" else None
     return _Group(shape, simultaneous, peak, union, len(children), exposure)
@@ -130,12 +144,8 @@ def _summary(groups: list[_Group | None]) -> dict:
     }
 
 
-def _execution(loaded: dict, operations: list[str]) -> dict:
+def _execution(loaded: dict, operations: list[str], links: dict) -> dict:
     records = loaded["records"]
-    links = defaultdict(list)
-    for i, row in enumerate(records):
-        if row["parent"] is not None:
-            links[row["parent"]].append(i)
     widths = Counter(map(len, links.values()))
     # Gaps are file-level counts. Do not guess which group a missing link affects.
     reliable = loaded["source"] == "otlp" and not any(loaded["gaps"].get(key) for key in trace_file._LINK_GAPS)
@@ -188,7 +198,7 @@ def _findings(execution: dict, observations: dict) -> list[dict]:
     return findings
 
 
-def analyze(loaded: dict) -> dict:
+def analyze(loaded: dict, *, include_agent_findings: bool = False) -> dict:
     """Describe all operation records, not distinct requests or cache-judged calls.
 
     A sibling group is all observed direct children of one parent with at least
@@ -196,6 +206,7 @@ def analyze(loaded: dict) -> dict:
     both overlap and separate components counts as mixed. Widths include parents
     with a single child. Union percentiles use one observation per comparable
     group, never a sum across parents. Latency uses nonfailed records by operation.
+    For diagnosis, include_agent_findings prepends OTLP failures, runs and output concentration.
     """
     ledger = loaded["source"] == "ledger"
     operations = []
@@ -208,25 +219,35 @@ def analyze(loaded: dict) -> dict:
     counts = {op: len(buckets[op]) for op in sorted(buckets)}
     timings = {op: _latency(buckets[op]) for op in counts}
     totals = {key: sum(t[key] for t in timings.values()) for key in ("samples", "failed", "invalid", "missing")}
-    execution = _execution(loaded, operations)
-    observations = _observations(loaded)
+    links = defaultdict(list)
+    for i, row in enumerate(loaded["records"]):
+        if row["parent"] is not None:
+            links[row["parent"]].append(i)
+    execution = _execution(loaded, operations, links)
+    calls, _ = trace_file._model_calls(loaded)
+    observations = _observations(loaded, calls)
+    findings = []
+    if include_agent_findings and not ledger:
+        from . import agent_findings
+
+        findings = agent_findings.findings(loaded, links, operations, calls)
+    findings.extend(_findings(execution, observations))
     return {
         "workload": {"records": len(operations), "failed": totals["failed"], "operations": counts,
                      "model_calls": len(operations) if ledger else sum(counts.get(op, 0) for op in _MODEL)},
         "execution": execution,
         "latency": {"unit": "ns", **totals, "operations": timings},
         "observations": observations,
-        "findings": _findings(execution, observations),
+        "findings": findings,
     }
 
 
-def _observations(loaded: dict) -> dict:
+def _observations(loaded: dict, calls: list[dict]) -> dict:
     """Only explicit measurements. Unreliable links could count the same work more than once."""
     if any(loaded["gaps"].get(key) for key in trace_file._LINK_GAPS):
         return {}
     records = loaded["records"]
     out = {}
-    calls, _ = trace_file._model_calls(loaded)
     if phases := generation.summarize(loaded, calls=calls):
         out["generation"] = phases
     if matches := repeated.summarize(loaded, calls=calls):

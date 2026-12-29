@@ -219,7 +219,7 @@ containing only `trace.jsonl`: a finished ledger export (not `export --baseline`
 at most 8 MiB and 20,000 rows or spans. Use regular files, not links. `discover` skips names or layouts
 that don't match; `doctor` reads and validates the named file. Requires directory-relative, no-follow opens
 (as on Linux and macOS). Don't put secrets in app names: they are printed. Protect exports as you would
-the ledger or traces; the reports don't print request ids, models or free text from them.
+the ledger or traces; by default the reports don't print request ids, models, tool names or free text from them.
 
 - `observe` and `diagnose` both show [operations, execution and latency](#execution-and-latency).
   `observe` makes no recommendations. Its **token totals** include only calls with both positive input
@@ -247,7 +247,7 @@ In Python, `prefixwise.registry.discover(directory)` returns the list in `discov
 For an in-memory export, `loaded = prefixwise.trace_file.load_bytes(raw)` takes `bytes` with the same
 8 MiB and 20,000-record limits. Like `load(path)`, it returns `source`, `records` in file order, a `traces`
 count and `gaps`. A record's `parent` is a zero-based index into `records`, or `None` for a root or an
-unjoined record. Check `gaps` before interpreting links. There are no raw ids, free text or timestamps.
+unjoined record. Check `gaps` before interpreting links. There are no raw ids, free text or timestamps by default. See [agent findings](#agent-findings) for tool identifiers.
 Pass `loaded` to `prefixwise.trace_file.graph` and `prefixwise.trace_file.review` for the `inspect` views.
 
 For a separate [GPU snapshot](accelerator.md), pass `--gpu-csv gpu.csv` or `gpu_csv="gpu.csv"`
@@ -283,6 +283,38 @@ None changes the cache review. `diagnose` can suggest a check based on paired ti
   including zero, out of `eligible` cache-review calls. Both pricing and retry counts use the same
   exclusions and innermost calls as `inspect`. No prices are inferred; for amounts see `prefixwise report`.
 
+### Agent findings
+
+`diagnose` checks OTLP spans before presenting the workload and the independent cache review. Try the
+[offline example](../README.md#diagnose-a-slow-agent-run-offline-unreleased). An abstention on cache
+causes doesn't rule out a tool failure. In `--json`, look in the top-level `findings`, not `review.findings`.
+Each of these checks adds a `kind` alongside `what` and `next`:
+
+- `failure`: failed spans out of all recorded spans for an operation. With one linked root and complete,
+  positive timings inside each parent, `occupied_ns` counts the union of failed intervals for that operation.
+  Overlapping failures count once. Otherwise occupancy is unknown (`null`), not zero. This is why failed
+  tools can occupy 180 seconds of a 399-second run while contributing no successful latency samples.
+- `repeated_tool`: at least three consecutive calls with the same `gen_ai.tool.name` among one parent's
+  direct children. All siblings must have reliable, non-overlapping timings. An intervening model call
+  breaks the sequence. If several runs qualify, the report shows the longest by occupied time and counts
+  the runs. Matching names don't prove matching arguments or a retry loop.
+- `output_concentration`: one call accounts for at least 80% of at least 1,000 measured output tokens
+  across two or more innermost model calls with `gen_ai.usage.output_tokens`. Look at `measured` and
+  `unknown` before generalizing. Missing counts aren't zero; a long response can be the requested result.
+
+Findings with measured durations appear longest first, with failures first on ties. Failures whose occupancy
+is unknown are called out separately from that comparison, not counted as zero. These cutoffs are prompts
+for review, not performance targets. Findings can describe the same time:
+**don't add their durations or treat them as recoverable latency**. Neither the trace nor a failure count
+establishes what would have happened without those calls.
+
+By default the report uses per-export aliases like `tool 1`. Only `diagnose --show-tool-names` asks to
+print tool identifiers in findings, including JSON. Names must start with an ASCII letter or underscore
+and contain only ASCII letters, digits, underscores and hyphens (64 characters maximum). Other names
+keep their aliases. Even a simple name can be sensitive; review the export before opting in or sharing.
+Python callers can set `show_tool_names=True` on `app_report(..., view="diagnose")`, or on `load` and
+`load_bytes` when preparing records for `execution.analyze(loaded, include_agent_findings=True)`.
+
 ### Execution and latency
 
 An embedding trace can say something useful even when **Cache review: ABSTAIN**. Suppose three parents
@@ -303,7 +335,7 @@ not server concurrency, hardware utilization, wasted time or a speedup.
   using positive integer timestamps (or canonical decimal strings). Equal timestamps measure zero;
   a reversed or incomplete pair is invalid. Ledger `latency_ms` is upstream time, rounded to nanoseconds;
   zero can mean unmeasured. Percentiles (`p50`, `p95`, `p99`) use the nearest rank, one duration per
-  timed record, not per user or session. No samples means `null`. JSON uses ns; text shows ms.
+  timed record, not per user or session. No samples means `null`. JSON uses ns; text uses readable units from nanoseconds to minutes.
 - **Execution.** `widths` counts parents by number of linked direct children. Two or more form one
   sibling group. Comparisons require positive, contained intervals, no failed members or dropped
   attributes (parent included), and no missing or ambiguous links in the file. Otherwise the group

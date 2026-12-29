@@ -311,3 +311,42 @@ def test_register_only_reads_selected_current_sessions(snapshot, capsys):
     assert not out and MARK not in err and "migration" in err and not list(root.iterdir())
     assert main([*args, "--where", f"session={MARK}"]) == 0
     assert registry.app_report(root, "checkout")["usage"]["prompt_tokens"] == 1000
+
+
+def test_agent_example_leads_with_findings_and_keeps_review(tmp_path, capsys):
+    from pathlib import Path
+    import runpy
+
+    runpy.run_path(str(Path(__file__).parents[1] / "examples/agent_trace.py"), run_name="__main__")
+    path = register(tmp_path, json.loads(capsys.readouterr().out))
+    args = ["--registry", str(tmp_path), "--app", "sample"]
+    assert main(["diagnose", *args]) == 0
+    text = capsys.readouterr().out
+    assert "lookup" not in text and "6/6 tool calls failed" in text.splitlines()[1]
+    assert text.index("180s") < text.index("consecutive") < text.index("96.8%") < text.index("Workload:")
+    assert "no successful calls to time" in text
+    assert "6m 39s" in text and "e+" not in text and "Cache review: ABSTAIN" in text
+    assert main(["diagnose", *args, "--json"]) == 0
+    raw = capsys.readouterr().out
+    assert "lookup" not in raw and json.loads(raw)["review"] == trace_file.inspect_file(str(path))["review"]
+    for extra in ([], ["--verbose"], ["--json"]):
+        assert main(["diagnose", *args, "--show-tool-names", *extra]) == 0
+        assert "lookup" in capsys.readouterr().out
+    for command in (["observe", *args], ["inspect", str(path)]):
+        assert main([*command, "--json"]) == 0
+        assert "lookup" not in capsys.readouterr().out
+        with pytest.raises(SystemExit) as exc:
+            main([*command, "--show-tool-names"])
+        assert exc.value.code == 2
+    with pytest.raises(trace_file.TraceFileError, match="diagnose"):
+        registry.app_report(tmp_path, "sample", "observe", show_tool_names=True)
+
+
+def test_latency_labels_cover_minutes_without_exponents_or_rounding_to_sixty():
+    from prefixwise.durations import duration
+
+    assert duration(1) == "1 ns"
+    assert duration(1500) == "1.5 µs"
+    assert duration(1_500_000) == "1.5 ms"
+    assert duration(59_999_999_999, minutes=True) == "1m 0s"
+    assert duration(210_250_000_000, minutes=True) == "3m 30.25s"

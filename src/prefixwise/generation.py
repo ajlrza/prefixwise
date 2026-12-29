@@ -107,7 +107,7 @@ def summarize(loaded: dict, *, calls: list[dict] | None = None) -> dict:
 
 
 def render(summary: dict, verbose: bool):
-    from .registry import _ms
+    from .durations import duration
 
     if not summary:
         return
@@ -118,7 +118,7 @@ def render(summary: dict, verbose: bool):
         if not verbose and not t["samples"] and not t["invalid"]:
             continue
         ranks = ("p50", "p95", "p99") if verbose else ("p50", "p95")
-        times = ", ".join(f"{p} {_ms(t[p])}" for p in ranks) if t["samples"] else "unknown"
+        times = ", ".join(f"{p} {duration(t[p], minutes=True)}" for p in ranks) if t["samples"] else "unknown"
         yield (f"  {label}: {times} ({t['samples']:,} measured, {t['missing']:,} missing, "
                f"{t['invalid']:,} invalid).")
     p = summary["paired"]

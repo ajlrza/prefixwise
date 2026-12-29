@@ -1505,7 +1505,8 @@ def cmd_registered(args) -> int:
         if args.command == "discover":
             report = {"apps": registry.discover(root)}
         else:
-            report = registry.app_report(root, args.app, args.command, gpu_csv=getattr(args, "gpu_csv", None))
+            report = registry.app_report(root, args.app, args.command, gpu_csv=getattr(args, "gpu_csv", None),
+                                         show_tool_names=getattr(args, "show_tool_names", False))
     except registry.TraceFileError as exc:
         print(f"prefixwise: {exc}", file=sys.stderr)
         return 2
@@ -1888,6 +1889,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--registry", metavar="DIR", help="directory of named exports (default: PREFIXWISE_REGISTRY)")
         if name != "discover":
             p.add_argument("--app", required=True, help="registered name from prefixwise discover")
+        if name == "diagnose":
+            p.add_argument("--show-tool-names", action="store_true", help="include simple tool identifiers in "
+                           "findings instead of aliases; names can be sensitive")
         if name in ("observe", "diagnose"):
             p.add_argument("--gpu-csv", metavar="PATH", help="also summarize a separate nvidia-smi CSV "
                            "(timestamp,index,utilization.gpu,memory.used,memory.total); not per request")

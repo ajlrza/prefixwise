@@ -37,7 +37,12 @@ def test_grades_are_per_embedding_and_process_cpu_is_per_server_root(tmp_path):
         text = registry.render(view, report, False)
         assert "1 of 2 graded embedding spans (5 total)" in text and "not task success" in text
         assert "Process CPU: p50 0 ms, p95 3 ms (2 of 4 server roots)" in text
-        assert MARK not in text and not report.get("findings")
+        assert MARK not in text
+        if view == "observe":
+            assert "findings" not in report
+        else:
+            assert [(f["kind"], f["operation"], f["failed"], f["occupied_ns"]) for f in report["findings"]] == [
+                ("failure", "embeddings", 1, None), ("failure", "request", 1, None)]
     assert "observations" not in trace_file.inspect_file(str(path))
     for view in ("describe", "doctor"):
         text = registry.render(view, registry.app_report(tmp_path, "sample", view), False)

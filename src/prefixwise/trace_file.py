@@ -15,8 +15,9 @@ those tokens; `observe` when the file shows token counts without a verdict, or v
 avoidable; `abstain` when it supports neither, with the reason. No cause is named that a verdict in the
 file did not name, and nothing here is a saving.
 
-Only counts, durations, flags and words from fixed lists are returned: never an id, a timestamp, a name,
-a model or free text from the file. The file is read once and nothing is written.
+By default only counts, durations, flags and words from fixed lists are returned: never an id, a timestamp, a name,
+a model or free text from the file. Explicit show_tool_names also permits short identifier labels.
+The file is read once and nothing is written.
 """
 
 from __future__ import annotations
@@ -401,6 +402,18 @@ def _role(span: dict, attrs: dict) -> tuple[str, str, str]:
     return "unknown", "unknown", "unknown"
 
 
+def _tool_label(record: dict, name, tools: dict, show: bool) -> None:
+    """Group locally by exact name, never by a truncated or sanitized prefix."""
+    if not isinstance(name, str) or not name.strip():
+        return
+    number = tools.setdefault(name, len(tools) + 1)
+    record["tool"] = f"tool {number}"
+    # Explicit opt-in only. Permit identifiers, not paths, messages or common credential formats.
+    if (show is True and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", name)
+            and not re.match(r"(?i)(pwk_|sk[-_]|gh[pousr]_|github_pat_|xox.-|AKIA|ASIA|AIza|eyJ|hf_)", name)):
+        record["tool"] = name
+
+
 def _span_record(span: dict, attrs: dict, gaps: Counter) -> dict:
     layer, operation, evidence = _role(span, attrs)
     status = span.get("status", {})
@@ -409,6 +422,8 @@ def _span_record(span: dict, attrs: dict, gaps: Counter) -> dict:
                                                               "STATUS_CODE_ERROR"), "invalid span status")
     _need(_count(span.get("droppedAttributesCount", 0)), "invalid dropped attribute count")
     record = _record(layer, operation, evidence, code in (2, "STATUS_CODE_ERROR") or "error.type" in attrs)
+    if operation in _MODEL_CALLS and _count(attrs.get("gen_ai.usage.output_tokens")):
+        record["output_tokens"] = attrs["gen_ai.usage.output_tokens"]
     record["priced"] = attrs.get("prefixwise.cost_usd", False)
     record["secondary_retry"] = attrs.get("prefixwise.cache.secondary_causes", False)
     kind = span.get("kind")
@@ -484,30 +499,31 @@ def _read_regular(path, *, dir_fd=None) -> bytes:
     return raw
 
 
-def load(path: str, max_bytes: int = MAX_BYTES, max_records: int = MAX_RECORDS) -> dict:
+def load(path: str, max_bytes: int = MAX_BYTES, max_records: int = MAX_RECORDS, *,
+         show_tool_names: bool = False) -> dict:
     """Read one file: {"source": "ledger" or "otlp", "records", "traces", "gaps"}. A record holds its layer and
     operation, its parent's index, verdict, token counts and optional measurements. duration_ns is a span's
     elapsed time or a successful ledger row's positive upstream latency rounded to ns. timing_invalid means a
     malformed duration, not an absent one. siblings_start_ns and explicit reply_ns are offsets from a joined,
     containing parent's start. correct is a reported boolean on a nonfailed embedding call, not independently
-    verified. No ids, absolute timestamps or free text are returned.
+    verified. No ids or absolute timestamps are returned. Only show_tool_names permits tool identifiers.
     TraceFileError when the file is neither kind, mixes both, is malformed, is over a limit or names more than
     one organization."""
-    return _load_bytes(_read(path, max_bytes), path, max_bytes, max_records)
+    return _load_bytes(_read(path, max_bytes), path, max_bytes, max_records, show_tool_names)
 
 
-def load_bytes(raw: bytes) -> dict:
+def load_bytes(raw: bytes, *, show_tool_names: bool = False) -> dict:
     """Like load(path) for an in-memory export, with the default size and record limits.
 
     Records are in file order. A parent is a zero-based record index or None (root or not joined).
-    Check gaps before interpreting links. No ids, timestamps or free text are returned.
+    Check gaps before interpreting links. By default no ids, timestamps or free text are returned.
     """
     if not isinstance(raw, bytes):
         raise TraceFileError("expected bytes from a trace export")
-    return _load_bytes(raw, None, MAX_BYTES, MAX_RECORDS)
+    return _load_bytes(raw, None, MAX_BYTES, MAX_RECORDS, show_tool_names)
 
 
-def _load_bytes(raw: bytes, path: str | None, max_bytes: int, max_records: int) -> dict:
+def _load_bytes(raw: bytes, path: str | None, max_bytes: int, max_records: int, show_tool_names: bool) -> dict:
     text = _decode(raw, path, max_bytes)
     hint = ", or raise --max-records" if path is not None else ""
     path = path or "input"
@@ -515,6 +531,7 @@ def _load_bytes(raw: bytes, path: str | None, max_bytes: int, max_records: int) 
     records, ids, clocks, seen, gaps = [], [], [], set(), Counter()
     scope = None
     groups = repeated.Groups()
+    tools = {}
 
     try:
         for line, doc in _documents(text):
@@ -554,6 +571,8 @@ def _load_bytes(raw: bytes, path: str | None, max_bytes: int, max_records: int) 
                                 _hex_id(item["spanId"], 16, "span id") if "spanId" in item else None,
                                 "" if parent_id == "" else _hex_id(parent_id, 16, "parent span id")))
                     record = _span_record(item, attrs, gaps)
+                    if record["operation"] == "execute_tool":
+                        _tool_label(record, attrs.get("gen_ai.tool.name"), tools, show_tool_names)
                     record.update(generation.read_span(item, attrs))
                     record.update(groups.read_span(item, attrs))
                     clocks.append((_span_start(item, record), attrs.get("prefixwise.reply_ns")))
