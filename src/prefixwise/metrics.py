@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 
 OK = "error IS NULL"
+PLACEMENT = f"{OK} AND cause IN ('routing_miss', 'evicted')"
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,10 @@ CATALOG: tuple[Metric, ...] = (
     Metric("avoidable_share", "1", "avoidable_tokens / prompt_tokens.", ratio=("avoidable_tokens", "prompt_tokens")),
     Metric("requests_wasteful", "{request}", "Requests whose miss was waste (legit = false).",
            f"SUM(CASE WHEN {OK} AND legit = 0 THEN 1 ELSE 0 END)"),
+    Metric("placement_confirmed", "{request}", "Routing misses or evictions marked confirmed by engine events.",
+           f"COUNT(CASE WHEN {PLACEMENT} AND evidence GLOB 'confirmed:*' THEN 1 END)"),
+    Metric("placement_inferred", "{request}", "Routing misses or evictions marked inferred by the classifier.",
+           f"COUNT(CASE WHEN {PLACEMENT} AND evidence GLOB 'inferred:*' THEN 1 END)"),
     Metric("requests_priced", "{request}", "Requests with a known price; the dollar metrics cover these only.",
            f"SUM(CASE WHEN {OK} AND cost IS NOT NULL THEN 1 ELSE 0 END)"),
     Metric("cost_usd", "USD", "Dollars for priced requests.", f"SUM(CASE WHEN {OK} THEN cost END)"),

@@ -35,8 +35,8 @@ CAUSE_PLAIN = {
     "below_min_prefix": "the prompt was too short for the provider to cache",
     "breakpoint_misplaced": "the cache breakpoint is missing, after volatile content, or left early while the stable prompt grew past it",
     "ttl_expired": "too long since the previous turn: the cache entry expired",
-    "evicted": "the engine evicted the cached prefix (memory full)",
-    "routing_miss": "nothing changed, but the request reached a machine without the cache",
+    "evicted": "cache eviction",
+    "routing_miss": "routing miss",
     "retry_replay": "an identical request was retried and missed",
     "unknown": "the cause could not be determined",
 }
@@ -533,8 +533,8 @@ def findings(ledger, since: float | None = None, until: float | None = None,
     s = metrics.summary(ledger, **window)
     by_cause = metrics.query(ledger, ["requests", "prompt_tokens", "cached_tokens", "avoidable_tokens",
                                       "avoidable_cost_usd", "requests_wasteful", "missed_tokens",
-                                      "missed_cost_usd", "requests_missed", "requests_missed_priced"],
-                             by="cause", **window)
+                                      "missed_cost_usd", "requests_missed", "requests_missed_priced",
+                                      "placement_confirmed", "placement_inferred"], by="cause", **window)
     waste, expected, unexplained = [], [], []
     avoidable_rows = _avoidable_rows(ledger, since, until)
     for r in by_cause:
@@ -547,6 +547,12 @@ def findings(ledger, since: float | None = None, until: float | None = None,
                 "missed_tokens": r["missed_tokens"], "missed_cost_usd": r["missed_cost_usd"],
                 "requests_missed": r["requests_missed"], "requests_missed_priced": r["requests_missed_priced"],
                 "details": _details(ledger, cause, window)}
+        if cause in ("evicted", "routing_miss"):
+            confirmed, inferred = r["placement_confirmed"], r["placement_inferred"]
+            tiers = {"confirmed": confirmed, "inferred": inferred, "unmarked": r["requests"] - confirmed - inferred}
+            item["evidence_tiers"] = tiers
+            counts = ", ".join(f"{n:,} {tier}" for tier, n in tiers.items() if n)
+            item["what"] += f" ({counts})"
         if cause == "unknown":  # not known to be expected, nor waste
             unexplained.append(item)
         elif r["avoidable_tokens"]:
