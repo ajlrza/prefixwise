@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 from collections import Counter
 
 from .classifier import MissCause
@@ -53,7 +54,7 @@ _EDGES = {"prefixwise-wrap": ("sdk", "sdk"), "prefixwise-proxy": ("gateway", "pr
 _APIS = {"chat": "chat", "messages": "chat", "responses": "chat", "generate_content": "generate_content"}
 _CAUSES = {c.value for c in MissCause}
 # Attributes that name the organization a span belongs to. None is standard: these are the names in common use.
-_ORG_KEYS = ("tenant.id", "org.id", "organization.id")
+_ORG_KEYS = ("org", "prefixwise.org", "tenant.id", "org.id", "organization.id")
 _ROW_KEYS = {"cause", "prompt_tokens", "cached_tokens", "avoidable_tokens"}  # on every ledger row since schema 1
 _UNREAD = object()  # an attribute that is there with a value this module does not read (an array, a double, bytes)
 
@@ -64,11 +65,11 @@ GAP_PLAIN = {
     "duplicate_id": "records with an id an earlier record already had",
     "cycle": "loops in the parent links",
     "several_roots": "spans without a parent in a trace that already had one",
-    "missing_identity": "rows without a request id",
+    "missing_identity": "records without a request id or a complete span identity",
     "dropped_attributes": "spans whose exporter dropped attributes",
     "unknown_operation": "records with nothing read here that says what kind of call they are",
 }
-_UNJOINED = ("duplicate_id", "cycle", "several_roots")  # a trace with one of these is not joined
+_UNJOINED = ("missing_identity", "duplicate_id", "cycle", "several_roots")
 
 RANKED_TEXT = ("Listed by the tokens the verdicts in this file mark avoidable. The order says what to test first, "
                "not what a fix would save.")
@@ -81,10 +82,9 @@ FIRST_TEXT = "Every judged call was the first of its conversation on its model, 
 NOTHING_TEXT = "No model call in this file carries a Prefixwise verdict or token counts."
 UNDECIDED_TEXT = ("Nothing in this file marks tokens avoidable, but not every request could be weighed (below), "
                   "so the file does not show that there was nothing to avoid.")
-IDENTITY_TEXT = ("Ids are missing or repeated, or parent links loop (the gaps above), so a call could be counted "
+IDENTITY_TEXT = ("The gaps above make the identities or parent links unreliable, so a call could be counted "
                  "twice or not at all. Export the file again with each request or span in it once.")
-INNERMOST_TEXT = ("Each model call is read once, from its innermost span: a span around another model-call span "
-                  "repeats its tokens.")
+INNERMOST_TEXT = "Only innermost model-call spans are counted: an outer span may report the same tokens."
 # Requests (model calls) the review leaves out or cannot judge, by why. Printed as "<why>: N requests."
 LEFT_OUT = {
     "failed": "Failed, not covered",
@@ -117,6 +117,8 @@ def _need(ok, why: str) -> None:
 # -- reading the file ---------------------------------------------------------------------
 
 def _read(path: str, max_bytes: int) -> str:
+    if not 0 < max_bytes < sys.maxsize:
+        raise TraceFileError("--max-bytes is outside the range of file sizes")
     try:
         with open(path, "rb") as fh:
             raw = fh.read(max_bytes + 1)
@@ -161,6 +163,10 @@ def _documents(text: str):
         whole = _parse(text)
     except json.JSONDecodeError:
         whole = None  # not one JSON value: JSON Lines
+    except _Bad:
+        raise
+    except ValueError:
+        raise _Bad("a JSON number is too large") from None
     except RecursionError:
         raise _Bad("the JSON is nested too deeply") from None
     if whole is not None:
@@ -199,7 +205,11 @@ def _facts(record: dict, cause, legit, prompt, cached, avoidable) -> None:
     prompt, cached, avoidable = record["prompt_tokens"], record["cached_tokens"], record["avoidable_tokens"]
     if prompt is not None and (cached or 0) + (avoidable or 0) > prompt:
         ok = False
-    if avoidable and record["legit"] is not False:
+    if avoidable and (record["legit"] is not False or record["cause"] in (
+            None, MissCause.NONE.value, MissCause.FIRST_WRITE.value, MissCause.MODEL_SWITCH.value,
+            MissCause.BELOW_MIN_PREFIX.value)):
+        ok = False
+    if record["legit"] is False and avoidable is None:
         ok = False
     record["invalid"] = not ok
 
@@ -300,8 +310,11 @@ def _role(span: dict, attrs: dict) -> tuple[str, str, str]:
 
 def _span_record(span: dict, attrs: dict, gaps: Counter) -> dict:
     layer, operation, evidence = _role(span, attrs)
-    status = span.get("status")
-    code = status.get("code") if isinstance(status, dict) else None
+    status = span.get("status", {})
+    code = status.get("code", 0) if isinstance(status, dict) else None
+    _need((type(code) is int and code in (0, 1, 2)) or code in ("STATUS_CODE_UNSET", "STATUS_CODE_OK",
+                                                              "STATUS_CODE_ERROR"), "invalid span status")
+    _need(_count(span.get("droppedAttributesCount", 0)), "invalid dropped attribute count")
     record = _record(layer, operation, evidence, code in (2, "STATUS_CODE_ERROR") or "error.type" in attrs)
     _facts(record, attrs.get("prefixwise.cache.cause"), attrs.get("prefixwise.cache.legit"),
            attrs.get("gen_ai.usage.input_tokens"), attrs.get("gen_ai.usage.cache_read.input_tokens"),
@@ -314,10 +327,14 @@ def _span_record(span: dict, attrs: dict, gaps: Counter) -> dict:
 
 def _join(records: list[dict], ids: list[tuple], gaps: Counter) -> int:
     """Give each span the index of its parent, found by trace id and span id only; the number of traces. A
-    parent may come after its child or in another resource's batch. A trace with a repeated span id, parent
+    parent may come after its child or in another resource's batch. A trace with a missing or repeated id, parent
     links that loop or more than one root is left unjoined: nothing in it is matched by its values instead."""
     lookup, unjoined, roots = {}, set(), set()
     for i, (trace, span_id, parent_id) in enumerate(ids):
+        if not trace or not span_id:
+            gaps["missing_identity"] += 1
+            unjoined.add(trace)
+            continue
         if (trace, span_id) in lookup:
             gaps["duplicate_id"] += 1
             unjoined.add(trace)
@@ -344,7 +361,7 @@ def _join(records: list[dict], ids: list[tuple], gaps: Counter) -> int:
     for i, (trace, _, _) in enumerate(ids):
         if trace not in unjoined:
             records[i]["parent"] = parents[i]
-    return len({trace for trace, _, _ in ids})
+    return len({trace for trace, _, _ in ids if trace})
 
 
 def load(path: str, max_bytes: int = MAX_BYTES, max_records: int = MAX_RECORDS) -> dict:
@@ -354,13 +371,8 @@ def load(path: str, max_bytes: int = MAX_BYTES, max_records: int = MAX_RECORDS) 
     one organization."""
     text = _read(path, max_bytes)
     source, line = None, None
-    records, ids, seen, orgs, gaps = [], [], set(), {}, Counter()
-
-    def one_org(key, value):  # one answer over two organizations' calls would describe neither
-        if isinstance(value, str) and value.strip():
-            orgs.setdefault(key, set()).add(value)
-            _need(len(orgs[key]) == 1, f"a second organization is named ({key}): inspect one organization's "
-                                       "records at a time")
+    records, ids, seen, gaps = [], [], set(), Counter()
+    scope = None
 
     try:
         for line, doc in _documents(text):
@@ -373,19 +385,26 @@ def load(path: str, max_bytes: int = MAX_BYTES, max_records: int = MAX_RECORDS) 
             for item, resource in _spans(doc) if kind == "otlp" else ((doc, None),):
                 _need(len(records) < max_records, f"more than {max_records:,} records: export a shorter window, "
                                                   "or raise --max-records")
+                attrs = item if kind == "ledger" else _attributes(item, "span")
+                current = {}
+                for key in _ORG_KEYS:
+                    inherited = (resource or {}).get(key)
+                    value = attrs.get(key, inherited)
+                    _need(value is None or (isinstance(value, str) and value.strip()),
+                          f"{key} is not a nonempty organization label")
+                    _need(inherited is None or inherited == value, f"conflicting organization labels ({key})")
+                    if value is not None:
+                        current[key] = value
+                _need(scope is None or current == scope, "organization labels differ: inspect one scope at a time")
+                scope = current
                 if kind == "ledger":
-                    one_org("org", item.get("org"))
                     gaps["flat_ledger"] += 1
                     record = _ledger_record(item, seen, gaps)
                 else:
-                    attrs = _attributes(item, "span")
-                    for key in _ORG_KEYS:
-                        one_org(key, resource.get(key))
-                        one_org(key, attrs.get(key))
-                    parent_id = item.get("parentSpanId") or ""
-                    ids.append((_hex_id(item.get("traceId"), 32, "trace id"),
-                                _hex_id(item.get("spanId"), 16, "span id"),
-                                parent_id and _hex_id(parent_id, 16, "parent span id")))
+                    parent_id = item.get("parentSpanId", "")
+                    ids.append((_hex_id(item["traceId"], 32, "trace id") if "traceId" in item else None,
+                                _hex_id(item["spanId"], 16, "span id") if "spanId" in item else None,
+                                "" if parent_id == "" else _hex_id(parent_id, 16, "parent span id")))
                     record = _span_record(item, attrs, gaps)
                 if record["operation"] == "unknown":
                     gaps["unknown_operation"] += 1
@@ -433,16 +452,16 @@ def _model_calls(loaded: dict) -> tuple[list[dict], bool]:
     records = loaded["records"]
     if loaded["source"] == "ledger":
         return records, False
-    calls = [i for i, r in enumerate(records) if r["operation"] in _MODEL_CALLS or r["operation"] == "cache"]
+    calls = {i for i, r in enumerate(records) if r["operation"] in _MODEL_CALLS or r["operation"] == "cache"}
     around, walked = set(), set()
     for i in calls:
         parent = records[i]["parent"]
         while parent is not None and parent not in walked:  # (no loops: a trace with one is not joined)
             walked.add(parent)
-            if records[parent]["operation"] in _MODEL_CALLS:
+            if parent in calls:
                 around.add(parent)
             parent = records[parent]["parent"]
-    return [records[i] for i in calls if i not in around], bool(around)
+    return [records[i] for i in calls - around], bool(around)
 
 
 def review(loaded: dict) -> dict:
@@ -460,7 +479,7 @@ def review(loaded: dict) -> dict:
     gaps = loaded["gaps"]
     out = {"status": ABSTAIN, "requests": {"read": 0, "judged": 0, **dict.fromkeys(LEFT_OUT, 0)},
            "findings": [], "notes": []}
-    if any(gaps[g] for g in _UNJOINED) or (gaps["missing_identity"] and len(loaded["records"]) > 1):
+    if any(gaps[g] for g in _UNJOINED):
         out["notes"] = [IDENTITY_TEXT]
         return out
     records, passed_over = _model_calls(loaded)
@@ -503,7 +522,7 @@ def review(loaded: dict) -> dict:
         out["status"] = REVIEW
         out["findings"] = ranked({"waste": [waste[cause] for cause in sorted(waste)]})
         notes = [RANKED_TEXT, SCOPE_TEXT, *notes]
-    elif uncached:
+    elif n["unjudged"]:
         out["status"] = OBSERVE
         out["findings"] = [{"support": OBSERVE, "cause": None, "what": UNCACHED_WHAT, "requests": n["unjudged"],
                             "uncached_tokens": uncached, "prompt_tokens": unjudged_prompt, "fix": None}]

@@ -167,6 +167,8 @@ def test_a_link_is_shown_only_where_the_ids_prove_it(tmp_path):
 
 
 @pytest.mark.parametrize("gap,spans", [
+    ("missing_identity", [{"spanId": f"{1:016x}"}]),
+    ("missing_identity", [span(1), chat(2, 1, 700, 0), {"traceId": f"{1:032x}"}]),
     ("duplicate_id", [span(1), chat(2, 1, 700, 0), chat(2, 1, 700, 0)]),
     ("cycle", [chat(1, 2, 700, 0), span(2, 1)]),
     ("cycle", [chat(1, 1, 700, 0)]),
@@ -246,6 +248,8 @@ def test_a_missing_count_is_not_a_count_of_zero(tmp_path):
     for r in (missing, no_counts):
         assert (r["status"], r["requests"]["zero_usage"], r["requests"]["no_usage"]) == (ABSTAIN, 0, 1)
         assert r["findings"] == [] and r["notes"][0] == trace_file.UNDECIDED_TEXT
+    all_read = read(tmp_path, otlp(chat(1, None, 4000, 4000)))["review"]
+    assert all_read["status"] == OBSERVE and all_read["findings"][0]["uncached_tokens"] == 0
     assert nothing_read["status"] == OBSERVE and nothing_read["findings"][0]["uncached_tokens"] == 4000
 
 
@@ -255,7 +259,8 @@ def test_a_missing_count_is_not_a_count_of_zero(tmp_path):
     {"cause": "history_edit", "legit": False, "cached_tokens": 5500, "avoidable_tokens": 501},  # more than uncached
     {"prompt_tokens": -1}, {"prompt_tokens": 6000.0}, {"prompt_tokens": True}, {"cached_tokens": "5500"},
     {"avoidable_tokens": [MARK]}, {"prompt_tokens": 10 ** 20}, {"legit": 2}, {"legit": "no"}, {"cause": 7},
-    {"cause": {MARK: MARK}},
+    {"cause": {MARK: MARK}}, {"cause": "none", "legit": False, "avoidable_tokens": 5},
+    {"cause": "history_edit", "legit": False, "avoidable_tokens": None},
 ])
 def test_a_wrong_kind_of_value_or_contradicting_counts_leaves_the_request_out(tmp_path, changes):
     alone = read(tmp_path, {**row(0), **changes})["review"]
@@ -302,9 +307,8 @@ def test_a_missing_or_repeated_request_id_abstains(tmp_path):
         report = read(tmp_path, waste(0, "volatile_system", 800), second)
         assert report["review"]["status"] == ABSTAIN and report["review"]["findings"] == []
         assert set(gaps(report)) - {"flat_ledger"} in ({"missing_identity"}, {"duplicate_id"})
-    # one row alone cannot be counted twice
     alone = read(tmp_path, {**waste(0, "volatile_system", 800), "request_id": None})
-    assert alone["review"]["status"] == REVIEW and gaps(alone)["missing_identity"] == 1
+    assert alone["review"]["status"] == ABSTAIN and gaps(alone)["missing_identity"] == 1
 
 
 def test_a_model_call_reported_by_two_spans_is_counted_once_from_the_innermost(tmp_path):
@@ -450,10 +454,13 @@ REFUSED = {
     "spans not a list": (json.dumps({"resourceSpans": [{"scopeSpans": [{"spans": MARK}]}]}), "not a list of spans"),
     "a span that is a string": (json.dumps({"resourceSpans": [{"scopeSpans": [{"spans": [MARK]}]}]}),
                                 "a span is not an object"),
-    "no trace id": (json.dumps(otlp({"spanId": f"{1:016x}"})), "a trace id is not 32 hex digits"),
+    "trace id not text": (json.dumps(otlp(dict(span(1), traceId=1))), "a trace id is not 32 hex digits"),
     "trace id of zeros": (json.dumps(otlp(span(1, trace=0))), "a trace id is not 32 hex digits"),
     "span id of zeros": (json.dumps(otlp(span(0))), "a span id is not 16 hex digits"),
     "base64 ids": (json.dumps(otlp(dict(span(1), spanId="AAAAAAAAAAE="))), "a span id is not 16 hex digits"),
+    "parent id false": (json.dumps(otlp(dict(span(1), parentSpanId=False))), "a parent span id is not 16 hex"),
+    "bad status": (json.dumps(otlp(dict(span(1), status={"code": "2"}))), "invalid span status"),
+    "bad dropped count": (json.dumps(otlp(dict(span(1), droppedAttributesCount=False))), "invalid dropped"),
     "parent id not hex": (json.dumps(otlp(dict(span(1), parentSpanId=MARK))), "a parent span id is not 16 hex"),
     "attributes not a list": (json.dumps(otlp(dict(span(1), attributes={MARK: 1}))), "span attributes are not a list"),
     "attribute without a key": (json.dumps(otlp(dict(span(1), attributes=[{"value": {"stringValue": MARK}}]))),
@@ -494,6 +501,8 @@ def test_what_is_not_a_text_file_is_refused(tmp_path, capsys):
 def test_the_size_limits_are_defaults_that_can_be_raised(tmp_path, capsys):
     assert (trace_file.MAX_BYTES, trace_file.MAX_RECORDS) == (8 * 1024 * 1024, 20_000)
     path = write(tmp_path, *(row(i) for i in range(5)))
+    assert main(["inspect", path, "--max-bytes", str(10**50)]) == 2
+    assert "outside the range" in capsys.readouterr().err
     size = len(open(path, "rb").read())
     with pytest.raises(TraceFileError, match=f"larger than {size - 1:,} bytes"):
         inspect_file(path, max_bytes=size - 1)
@@ -514,19 +523,20 @@ def test_the_size_limits_are_defaults_that_can_be_raised(tmp_path, capsys):
         assert f"{flag} takes a number above zero" in capsys.readouterr().err
 
 
-def test_a_file_that_names_two_organizations_is_refused(tmp_path):
-    with pytest.raises(TraceFileError, match=r"line 2: a second organization is named \(org\)") as err:
-        inspect_file(write(tmp_path, row(0, org="acme"), row(1, org="globex")))
-    assert "acme" not in str(err.value) and "globex" not in str(err.value)
-    assert read(tmp_path, row(0, org="acme"), row(1, org="acme"), row(2))["graph"]["records"] == 3  # one, or none named
-    two = [otlp(span(1), resource={"tenant.id": "acme"}), otlp(span(2, 1, **{"tenant__id": "globex"}))]
-    with pytest.raises(TraceFileError, match=r"a second organization is named \(tenant.id\)"):
-        inspect_file(write(tmp_path, *two))
-    for key in ("org.id", "organization.id"):
-        with pytest.raises(TraceFileError, match="a second organization"):
-            inspect_file(write(tmp_path, otlp(span(1), resource={key: "acme"}), otlp(span(2), resource={key: "globex"})))
-    one = [otlp(span(1), resource={"tenant.id": "acme"}), otlp(span(2, 1, tenant__id="acme"), span(3, 1))]
-    assert read(tmp_path, *one)["graph"]["linked"] == 2
+def test_organization_labels_must_match_on_every_record(tmp_path):
+    assert read(tmp_path, row(0, org="north"), row(1, org="north"))["graph"]["records"] == 2
+    for other in ("south", None, 123, ""):
+        with pytest.raises(TraceFileError, match="line 2: .*organization") as err:
+            read(tmp_path, row(0, org="north"), {**row(1), "org": other})
+        assert "north" not in str(err.value) and "south" not in str(err.value)
+    for key in ("org", "prefixwise.org", "tenant.id", "org.id", "organization.id"):
+        first = otlp(span(1), resource={key: "north"})
+        assert read(tmp_path, first, otlp(span(2, 1, **{key: "north"})))["graph"]["linked"] == 1
+        for other in ({key: "south"}, {}, {key: 12}):
+            with pytest.raises(TraceFileError, match="organization"):
+                read(tmp_path, first, otlp(span(2, 1, **other)))
+        with pytest.raises(TraceFileError, match="conflicting organization"):
+            read(tmp_path, otlp(span(1, **{key: "south"}), resource={key: "north"}))
 
 
 # -- the command ------------------------------------------------------------------------

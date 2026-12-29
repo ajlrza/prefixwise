@@ -142,19 +142,19 @@ root, rows without a request id, spans whose exporter dropped attributes.
 | `observe` | Token counts without a verdict (another instrumentation's GenAI spans), or every request judged and nothing avoidable | Without verdicts: how many input tokens were not read from the cache. No cause and no fix is named, since first writes and new content are uncached too. |
 | `abstain` | Neither | Why: no model call with a verdict or counts, every request the first of its conversation, requests that could not be weighed, or ids that cannot be trusted |
 
-Each model call is read once. Where a model-call span has another model-call span below it (an instrumented client
-calling through the Prefixwise proxy), only the innermost is read, since both report the same tokens. Requests left
+Only the innermost model-call spans are counted. An outer span can repeat the same tokens (an instrumented client
+calling through the Prefixwise proxy), so this can omit distinct nested calls. Requests left
 out are counted by why: failed, attributes dropped, a count or verdict of the wrong kind or counts that contradict
 each other, no token counts, zero prompt tokens, no verdict, cause not determined. A count that is missing is not
-read as zero. If a row's request id is missing or repeated, a span id is repeated, parent links loop or a trace has
-more than one root, the review abstains, because a call could be counted twice or not at all.
+read as zero. If a request id or span identity is missing or repeated, parent links loop or a trace has more
+than one root, the review abstains, because a call could be counted twice or not at all.
 
 **What it reads.** From a span: its ids, kind, status and dropped-attribute count, `gen_ai.operation.name`,
 `gen_ai.usage.input_tokens`, `gen_ai.usage.cache_read.input_tokens`, Prefixwise's `prefixwise.cache.cause`, `.legit`
 and `.avoidable_tokens`, and whether `gen_ai.provider.name` (or `gen_ai.system`), `prefixwise.provider` and
 `error.type` are there. From a ledger row: `cause`, `legit`, `prompt_tokens`,
 `cached_tokens`, `avoidable_tokens`, `status`, `error`, `request_id`, `edge`, `api`, `org` and `schema_version`.
-Message text, names and every other attribute are skipped unread.
+The JSON parser reads the whole file, but message text and names are not used or printed.
 
 **What it refuses** (exit 2, one line on stderr; any answer, an abstention included, is exit 0):
 
@@ -163,9 +163,9 @@ Message text, names and every other attribute are skipped unread.
   read that one with `prefixwise report --ledger`);
 - trace and span ids that are not hex, as OTLP JSON writes them, or all zeros; a span that repeats an attribute key;
 - a ledger row written by a newer Prefixwise (a higher `schema_version`);
-- a file that names more than one organization: `org` on a row, or `tenant.id`, `org.id` or `organization.id` on a
-  span or its resource. One answer over two organizations' calls would describe neither. These labels are all it
-  checks: a file that names no organization is read as one;
+- inconsistent organization labels (`org`, `prefixwise.org`, `tenant.id`, `org.id`, `organization.id`). Supply a
+  single trusted export: every row or span must carry the same labels, including which are missing. Spans inherit
+  labels from their resource. A file without labels is treated as one scope; the command cannot verify its origin;
 - more than 8 MiB or 20,000 rows or spans, since the file is read whole. `--max-bytes` and `--max-records` raise
   either limit.
 
