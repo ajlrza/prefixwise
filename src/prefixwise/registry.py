@@ -82,7 +82,7 @@ def _load(registry, app):
                 after = os.fstat(fd)
                 if before.st_ctime_ns != after.st_ctime_ns or len(raw) != min(before.st_size, trace.MAX_BYTES + 1):
                     raise TraceFileError("trace.jsonl changed while being read; register a finished export")
-    return trace._load_bytes(raw, _FILE)
+    return trace.load_bytes(raw)
 
 
 def app_report(registry: str | os.PathLike, app: str, view: str = "observe") -> dict:

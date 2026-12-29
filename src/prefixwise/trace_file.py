@@ -124,13 +124,18 @@ def _read(path: str, max_bytes: int) -> bytes:
         raise TraceFileError(f"cannot read {path}: {exc.strerror or exc}") from None
 
 
-def _decode(raw: bytes, path: str, max_bytes: int) -> str:
+def _decode(raw: bytes, path: str | None, max_bytes: int) -> str:
     if len(raw) > max_bytes:
+        if path is None:
+            raise TraceFileError(f"input is larger than {max_bytes:,} bytes. Export a shorter window.")
         raise TraceFileError(f"{path} is larger than {max_bytes:,} bytes. Export a shorter window, or raise "
                              "--max-bytes.")
     if raw.startswith(b"SQLite format 3\x00"):
+        if path is None:
+            raise TraceFileError("expected an export, not a ledger")
         raise TraceFileError(f"{path} is a ledger, not an export of one. Read it with: prefixwise report --ledger "
                              f"{path}")
+    path = path or "input"
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -389,8 +394,21 @@ def load(path: str, max_bytes: int = MAX_BYTES, max_records: int = MAX_RECORDS) 
     return _load_bytes(_read(path, max_bytes), path, max_bytes, max_records)
 
 
-def _load_bytes(raw: bytes, path: str, max_bytes: int = MAX_BYTES, max_records: int = MAX_RECORDS) -> dict:
+def load_bytes(raw: bytes) -> dict:
+    """Like load(path) for an in-memory export, with the default size and record limits.
+
+    Records are in file order. A parent is a zero-based record index or None (root or not joined).
+    Check gaps before interpreting links. No ids, timestamps or free text are returned.
+    """
+    if not isinstance(raw, bytes):
+        raise TraceFileError("expected bytes from a trace export")
+    return _load_bytes(raw, None, MAX_BYTES, MAX_RECORDS)
+
+
+def _load_bytes(raw: bytes, path: str | None, max_bytes: int, max_records: int) -> dict:
     text = _decode(raw, path, max_bytes)
+    hint = ", or raise --max-records" if path is not None else ""
+    path = path or "input"
     source, line = None, None
     records, ids, seen, gaps = [], [], set(), Counter()
     scope = None
@@ -406,8 +424,8 @@ def _load_bytes(raw: bytes, path: str, max_bytes: int = MAX_BYTES, max_records: 
             _need(source in (None, kind), "the file mixes ledger rows and OTLP trace documents")
             source = kind
             for item, resource in _spans(doc) if kind == "otlp" else ((doc, None),):
-                _need(len(records) < max_records, f"more than {max_records:,} records: export a shorter window, "
-                                                  "or raise --max-records")
+                _need(len(records) < max_records, f"more than {max_records:,} records: "
+                                                  f"export a shorter window{hint}")
                 attrs = item if kind == "ledger" else _attributes(item, "span")
                 current = {}
                 for key in _ORG_KEYS:

@@ -232,3 +232,9 @@ In Python, `prefixwise.registry.discover(directory)` returns the list in `discov
 (`describe`, `doctor`, `observe` or `diagnose`). Each includes `app`, `source` and `graph`. `observe` adds
 `requests` and `usage` (`measured`, `prompt_tokens`, `cached_tokens`, `uncached_tokens`); `diagnose` adds
 `review` as in `inspect`. Catch `prefixwise.trace_file.TraceFileError` for bad inputs.
+
+For an in-memory export, `loaded = prefixwise.trace_file.load_bytes(raw)` takes `bytes` with the same
+8 MiB and 20,000-record limits. Like `load(path)`, it returns `source`, `records` in file order, a `traces`
+count and `gaps`. A record's `parent` is a zero-based index into `records`, or `None` for a root or an
+unjoined record. Check `gaps` before interpreting links. There are no raw ids, free text or timestamps.
+Pass `loaded` to `prefixwise.trace_file.graph` and `prefixwise.trace_file.review` for the `inspect` views.
