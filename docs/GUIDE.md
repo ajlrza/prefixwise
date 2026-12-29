@@ -223,6 +223,7 @@ prefixwise report --by agent_id              # compare agent / prompt versions p
 prefixwise report --compare long short       # two tasks side by side, with the difference (one long session vs several short ones)
 prefixwise report --html report.html         # the report as one HTML page (see below)
 prefixwise explain examples/session.jsonl    # offline: diagnose a saved session (examples/ is in this repo)
+prefixwise inspect examples/trace.otlp.jsonl # offline: what a trace file or a ledger export holds, and what it supports saying
 ```
 
 ### What to change first, and compare after fix
@@ -630,6 +631,7 @@ Each detail is claimed only when all of its conditions hold; otherwise there is 
 | `prefixwise task ID --success\|--failure` | Record a task outcome (safe while the proxy runs). |
 | `prefixwise request REQUEST_ID [--json]` | One request's ledger entry (from `X-Prefixwise-Request-Id`). |
 | `prefixwise explain A.json B.json` / `explain SESSION.jsonl [--json] [--fail-on-waste] [--diff]` | Offline diagnosis of saved request bodies, or `{"request": ..., "usage": ..., "session_id": ..., "gap_seconds": ...}` records. |
+| `prefixwise inspect PATH [--json] [--max-bytes N] [--max-records N]` | Offline, read-only: one trace file (a ledger as JSON Lines from `prefixwise export` or a `--sink file://`, or OpenTelemetry traces as OTLP JSON). The calls in it by layer and operation, how they connect by parent span ids, and whether it supports a cache-miss `review` (Prefixwise's verdicts are in the file), `observe` (token counts only: no cause is named) or `abstain`. Exit 0 for any answer, 2 for a file it cannot read ([what it reads and refuses](opentelemetry.md#reading-a-trace-file-prefixwise-inspect)). |
 
 **HTTP endpoints:** `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages` (streaming supported on all three; the same paths without `/v1` also work, and query strings are forwarded). When the upstream is theirs, Gemini's `generateContent`, Google Cloud's `rawPredict` and Azure's paths are recorded too (above: Gemini, Azure, and Google Cloud in the paragraph on wrapping the Vertex client). Any other path, such as `GET /v1/models` or `count_tokens`, passes through to the upstream unchanged and is not recorded. Also: `POST /tasks {"task_id", "success"}`, `GET /requests/<id>`, `GET /engine` (the KV-event stream's health), `GET /ledger`, `GET /metrics` (Prometheus), `GET /health`, and the `/api/v1` API ([docs/API.md](API.md)).
 

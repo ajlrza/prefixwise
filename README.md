@@ -132,7 +132,7 @@ Nineteen causes, each marked as waste or as a legitimate miss. The ones people m
 | `ttl_expired` | The gap since the last turn outlived the cache | A longer TTL, if the reads pay for it |
 | `evicted` | A self-hosted engine dropped the session's blocks | More KV memory, or an offload tier |
 
-Beyond the report: `prefixwise explain --diff a.json b.json` shows what changed between two requests, `prefixwise fixes` ranks fixes by the tokens they would save, and every non-streaming response carries an `X-Prefixwise-Cause` header (for a stream, look the request up by its id). All causes and details: [guide](docs/GUIDE.md#what-it-tells-you).
+Beyond the report: `prefixwise explain --diff a.json b.json` shows what changed between two requests, `prefixwise fixes` ranks fixes by the tokens they would save, `prefixwise inspect traces.jsonl` reads an OpenTelemetry trace file (OTLP JSON) or a ledger export offline ([what it says](docs/opentelemetry.md#reading-a-trace-file-prefixwise-inspect)), and every non-streaming response carries an `X-Prefixwise-Cause` header (for a stream, look the request up by its id). All causes and details: [guide](docs/GUIDE.md#what-it-tells-you).
 
 ## Fix
 

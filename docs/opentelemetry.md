@@ -87,3 +87,91 @@ The span covers the call: from when the proxy received the request (or, in proce
 SDK call started) to when its response was recorded; a resend without a field an upstream
 rejected stays within the one span. Exporting can never fail a request: an error is reported
 once on stderr and ignored.
+
+## Reading a trace file: `prefixwise inspect`
+
+`prefixwise inspect PATH` reads one trace file you already have and says what is in it. It needs no proxy,
+no key and no network, writes nothing, and prints only counts and its own words: never an id, a name, a model
+or an attribute value from the file.
+
+```bash
+prefixwise inspect examples/trace.otlp.jsonl   # OTLP JSON: one {"resourceSpans": [...]} object, or one per line
+prefixwise inspect rows.jsonl                  # a ledger as JSON Lines: prefixwise export, or a --sink file
+prefixwise inspect rows.jsonl --json           # the same answer as data
+```
+
+```text
+OpenTelemetry traces: 5 spans in 1 trace, 4 linked to a parent in this file
+
+Calls (layer / operation, records, how it is known)
+  app / execute_tool        1  inferred
+  app / invoke_agent        1  inferred
+  provider / chat           3  inferred
+Links (a span to its direct children, by span id)
+  app / invoke_agent -> app / execute_tool        1
+  app / invoke_agent -> provider / chat           3
+Layers not seen: sdk, gateway, engine, retrieval. Not seen in this file is not the same as absent.
+
+Cache review: REVIEW
+  1. the same tools were sent in a different order or format (1 request, 3,000 tokens marked avoidable)
+     To test: Send the same tools in the same order, written the same way, on every request.
+  Listed by the tokens the verdicts in this file mark avoidable. The order says what to test first, not what a fix would save.
+  This covers prompt caching. It says nothing about waiting time or whether the tasks came out right.
+```
+
+**The calls and how they connect.** Records are grouped by layer (`app`, `sdk`, `gateway`, `provider`, `engine`,
+`retrieval`, or `unknown`) and operation, and each group says how it is known:
+
+| How it is known | What stands behind it |
+|---|---|
+| `observed` | Prefixwise wrote the record. A ledger row's `edge` names where it was recorded: `prefixwise-wrap` is `sdk`, `prefixwise-proxy` and `import-gateway` are `gateway`. LiteLLM runs as an SDK or as a gateway and an ASGI app can be any server, so `litellm` and `prefixwise-asgi` name no layer. A `prefixwise.cache` span (`PREFIXWISE_OTEL=cause`) is one call's verdict and names no layer either. |
+| `inferred` | Read from a span's standard attributes: `gen_ai.operation.name` of `chat`, `generate_content`, `text_completion` or `embeddings` is a call to a model API (`provider`), `invoke_agent` and `execute_tool` are `app`, `retrieval` is `retrieval`; a span of kind SERVER is a `request` to some server. It is the caller's span: it does not show which backend served the call. A ledger row is counted a second time this way, as the API its `api` column names. |
+| `unknown` | Nothing read here says what the record is. A provider name alone says which API was called. It is never read as an SDK, a gateway or an engine. |
+
+A link is a span's direct parent, found by trace id and span id, in any order and across batches. Nothing is
+joined by time, name, model or session. A ledger row has no parent link, so a ledger shows calls and not how they
+connect. A layer that is "not seen" is one this file does not show; today no file shows `engine`. Under "Gaps" it
+lists what the file cannot show: parents that are not in the file, repeated ids, loops, a trace with more than one
+root, rows without a request id, spans whose exporter dropped attributes.
+
+**The cache review** is one of three, by what the file supports:
+
+| Status | When | What it says |
+|---|---|---|
+| `review` | The file holds Prefixwise verdicts that mark tokens avoidable: ledger rows, or spans Prefixwise exported in either mode | Each such cause with its requests and tokens, most tokens first, in the report's words for the cause and the fix. The order says what to test first. It is not a saving, and no dollars are shown. |
+| `observe` | Token counts without a verdict (another instrumentation's GenAI spans), or every request judged and nothing avoidable | Without verdicts: how many input tokens were not read from the cache. No cause and no fix is named, since first writes and new content are uncached too. |
+| `abstain` | Neither | Why: no model call with a verdict or counts, every request the first of its conversation, requests that could not be weighed, or ids that cannot be trusted |
+
+Each model call is read once. Where a model-call span has another model-call span below it (an instrumented client
+calling through the Prefixwise proxy), only the innermost is read, since both report the same tokens. Requests left
+out are counted by why: failed, attributes dropped, a count or verdict of the wrong kind or counts that contradict
+each other, no token counts, zero prompt tokens, no verdict, cause not determined. A count that is missing is not
+read as zero. If a row's request id is missing or repeated, a span id is repeated, parent links loop or a trace has
+more than one root, the review abstains, because a call could be counted twice or not at all.
+
+**What it reads.** From a span: its ids, kind, status and dropped-attribute count, `gen_ai.operation.name`,
+`gen_ai.usage.input_tokens`, `gen_ai.usage.cache_read.input_tokens`, Prefixwise's `prefixwise.cache.cause`, `.legit`
+and `.avoidable_tokens`, and whether `gen_ai.provider.name` (or `gen_ai.system`), `prefixwise.provider` and
+`error.type` are there. From a ledger row: `cause`, `legit`, `prompt_tokens`,
+`cached_tokens`, `avoidable_tokens`, `status`, `error`, `request_id`, `edge`, `api`, `org` and `schema_version`.
+Message text, names and every other attribute are skipped unread.
+
+**What it refuses** (exit 2, one line on stderr; any answer, an abstention included, is exit 0):
+
+- a file that is not UTF-8 JSON, has a repeated key in an object or a number that is not finite, mixes ledger rows
+  with OTLP documents, or holds something that is neither (a CSV export, OTLP protobuf, a ledger's SQLite file:
+  read that one with `prefixwise report --ledger`);
+- trace and span ids that are not hex, as OTLP JSON writes them, or all zeros; a span that repeats an attribute key;
+- a ledger row written by a newer Prefixwise (a higher `schema_version`);
+- a file that names more than one organization: `org` on a row, or `tenant.id`, `org.id` or `organization.id` on a
+  span or its resource. One answer over two organizations' calls would describe neither. These labels are all it
+  checks: a file that names no organization is read as one;
+- more than 8 MiB or 20,000 rows or spans, since the file is read whole. `--max-bytes` and `--max-records` raise
+  either limit.
+
+`--json` gives `{"source": "ledger" | "otlp", "graph": {...}, "review": {...}}`. `graph` has `records`, `traces`,
+`linked`, `nodes` (`layer`, `operation`, `evidence`, `count`), `edges` (`from` and `to` are positions in `nodes`,
+with a `count`), `layers_seen`, `layers_not_seen` and `gaps`. `review` has `status`, `requests` (how many were
+read, how many had a verdict, and how many were left out, by why), `findings` and `notes`. Each finding carries
+`support` (`review` or `observe`), so a consumer can tell a cause Prefixwise named from a bare count. From Python:
+`prefixwise.trace_file.inspect_file(path)` returns the same dict and raises `TraceFileError` for a file it refuses.
