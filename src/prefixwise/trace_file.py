@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import stat
 import sys
 from collections import Counter
 
@@ -457,6 +459,23 @@ def _join(records: list[dict], ids: list[tuple], gaps: Counter) -> int:
     return len({trace for trace, _, _ in ids if trace})
 
 
+def _regular(info):
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _read_regular(path, *, dir_fd=None) -> bytes:
+    """Bounded read of a finished snapshot. Callers check the extra byte and name the input on errors."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(fd)
+        if not _regular(before):
+            raise OSError
+        raw = stream.read(MAX_BYTES + 1)
+        if before.st_ctime_ns != os.fstat(fd).st_ctime_ns or len(raw) != min(before.st_size, MAX_BYTES + 1):
+            raise OSError
+    return raw
+
+
 def load(path: str, max_bytes: int = MAX_BYTES, max_records: int = MAX_RECORDS) -> dict:
     """Read one file: {"source": "ledger" or "otlp", "records", "traces", "gaps"}. A record holds its layer and
     operation, its parent's index, verdict, token counts and optional measurements. duration_ns is a span's
@@ -605,6 +624,11 @@ def _left_out(r: dict) -> str | None:
     return "failed" if r["failed"] else "dropped" if r["dropped"] else "invalid" if r["invalid"] else None
 
 
+# Exported labels alone do not say whether an engine event confirmed the verdict.
+_PLACEMENT = {MissCause.EVICTED.value: "the verdict reports an eviction",
+              MissCause.ROUTING_MISS.value: "the verdict reports a routing miss"}
+
+
 def review_with_usage(loaded: dict) -> tuple[dict, dict]:
     """Review and paired usage on the very same model calls. Verdict-only spans need not carry usage."""
     usage = {"measured": 0, "prompt_tokens": None, "cached_tokens": None, "uncached_tokens": None}
@@ -643,9 +667,10 @@ def review_with_usage(loaded: dict) -> tuple[dict, dict]:
         if r["cause"] == MissCause.UNKNOWN.value:
             n["undetermined"] += 1
         elif r["avoidable_tokens"]:  # (waste only: _facts)
-            row = waste.setdefault(r["cause"], {"support": REVIEW, "cause": r["cause"],
-                                                "what": CAUSE_PLAIN[r["cause"]], "requests": 0,
-                                                "avoidable_tokens": 0, "fix": FIX_PLAIN.get(r["cause"])})
+            cause = r["cause"]
+            row = waste.setdefault(cause, {"support": REVIEW, "cause": cause, "requests": 0,
+                                           "what": _PLACEMENT.get(cause, CAUSE_PLAIN[cause]),
+                                           "avoidable_tokens": 0, "fix": FIX_PLAIN.get(cause)})
             row["requests"] += 1
             row["avoidable_tokens"] += r["avoidable_tokens"]
         elif r["cause"] in (MissCause.FIRST_WRITE.value, MissCause.MODEL_SWITCH.value):
@@ -658,6 +683,9 @@ def review_with_usage(loaded: dict) -> tuple[dict, dict]:
         out["status"] = REVIEW
         out["findings"] = ranked({"waste": [waste[cause] for cause in sorted(waste)]})
         notes = [RANKED_TEXT, SCOPE_TEXT, *notes]
+        if waste.keys() & _PLACEMENT.keys():
+            notes.append("Routing and eviction labels may be inferred. Check the original ledger report or engine "
+                         "events for confirmation; these labels do not establish memory pressure.")
     elif n["unjudged"]:
         out["status"] = OBSERVE
         out["findings"] = [{"support": OBSERVE, "cause": None, "what": UNCACHED_WHAT, "requests": n["unjudged"],
