@@ -94,6 +94,22 @@ def test_replay_wins_in_a_mixed_file(tmp_path, monkeypatch, capsys):
     assert (tmp_path / "prefixwise-gateway.db").exists()
 
 
+@pytest.mark.parametrize("include_full", [False, True])
+def test_usage_import_takes_precedence_over_traces(tmp_path, monkeypatch, capsys, include_full):
+    rows = [_row(1, [3, 5]), {"startTime": 1800000000, "model": "demo", "prompt_tokens": 41}, _row(2, [3, 9])]
+    if include_full:
+        rows.append({"start_time": 1800000010, "request": {"model": "demo", "messages": []},
+                     "response": {"usage": {"prompt_tokens": 7, "completion_tokens": 2}}})
+    assert _run(tmp_path, monkeypatch, rows, "--json") == 0
+    out, err = capsys.readouterr()
+    assert "2 block trace line(s)" in err and "separate file" in err
+    stats = json.loads(out)
+    assert stats["usage_only"] == 1 and stats["imported"] == 1 + include_full and "shared_blocks" not in stats
+    assert main(["report", "--ledger", "prefixwise-gateway.db", "--json"]) == 0
+    f = json.loads(capsys.readouterr().out)["findings"]
+    assert f["usage_only"] == 1 and not f["waste"] and f["summary"]["prompt_tokens"] == 41 + 7 * include_full
+
+
 def test_matches_pairwise_comparison():
     rng = random.Random(13)
     requests = [_row(rng.randrange(25), [rng.randrange(4) for _ in range(rng.randrange(1, 10))]) for _ in range(150)]
