@@ -217,7 +217,7 @@ def _measurements(report, verbose):
         else:
             yield "Sibling overlap unknown: no parent with two or more children."
         return
-    if not report.get("findings") or len(e["by_operation"]) > 1 or e["unknown_groups"]:
+    if verbose or not report.get("findings") or len(e["by_operation"]) > 1 or e["unknown_groups"]:
         yield (f"Groups on the recorded timeline: {e['serial_groups']:,} without overlap, "
                f"{e['overlap_groups']:,} overlapping, {e['mixed_groups']:,} mixed, {e['unknown_groups']:,} unknown.")
     for op, cohort in e["by_operation"].items():

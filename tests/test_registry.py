@@ -350,3 +350,27 @@ def test_latency_labels_cover_minutes_without_exponents_or_rounding_to_sixty():
     assert duration(1_500_000) == "1.5 ms"
     assert duration(59_999_999_999, minutes=True) == "1m 0s"
     assert duration(210_250_000_000, minutes=True) == "3m 30.25s"
+
+
+@pytest.mark.parametrize("with_chats", [True, False])
+def test_healthy_serial_agent_records_timing_without_an_alert(tmp_path, capsys, with_chats):
+    def call(op, n, start, end, **attrs):
+        return dict(timed(op, n, 1 if n > 1 else None, (1 + start) * 10**9, (1 + end) * 10**9, **attrs),
+                    status={"code": 1})
+
+    spans = [call("invoke_agent", 1, 0, 399)]
+    if with_chats:
+        spans += [call("chat", 2, 0, 90, gen_ai__usage__output_tokens=300),
+                  call("chat", 9, 270, 399, gen_ai__usage__output_tokens=310)]
+    spans += [call("execute_tool", i + 3, 90 + i * 30, 120 + i * 30, gen_ai__tool__name=f"step_{i}")
+              for i in range(6)]
+    register(tmp_path, otlp(*spans))
+    args = ["diagnose", "--registry", str(tmp_path), "--app", "sample"]
+    assert main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    kind = "mixed" if with_chats else "execute_tool"
+    assert report["execution"]["by_operation"][kind]["serial_groups"] == 1
+    assert report["findings"] == []
+    assert main([*args, "--verbose"]) == 0
+    text = capsys.readouterr().out
+    assert "1 without overlap" in text and "Peak simultaneous siblings: 1" in text and "Next:" not in text

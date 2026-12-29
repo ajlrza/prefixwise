@@ -169,12 +169,14 @@ def _findings(execution: dict, observations: dict) -> list[dict]:
     findings = []
     for op, cohort in execution["by_operation"].items():
         n, serial = cohort["comparable_groups"], cohort["serial_groups"]
-        if not n or op in ("unknown", "cache"):
+        # A normal agent can alternate model and tool calls, or call several different tools once.
+        # Keep those timings in execution without prescribing a change to their order.
+        if not n or op in ("unknown", "cache", "mixed") or (op == "execute_tool" and n == 1):
             continue
         label = {"embeddings": "embedding calls", "chat": "chat calls", "execute_tool": "tool calls",
                  "invoke_agent": "agent calls", "generate_content": "content generation calls",
                  "text_completion": "text completion calls", "retrieval": "retrieval calls",
-                 "request": "request spans", "mixed": "calls of different kinds"}.get(op, "child spans")
+                 "request": "request spans"}.get(op, "child spans")
         if n == 1:
             shape = "no overlap" if serial else "partial overlap" if cohort["mixed_groups"] else "overlap"
             what = f"In the only comparable group, {label} showed {shape}."

@@ -343,7 +343,9 @@ not server concurrency, hardware utilization, wasted time or a speedup.
   form one connected set of overlapping intervals, and `mixed_groups` have both overlapping and
   separate intervals. `peak_siblings` is the largest number of intervals active together; `union_ns`
   reports percentiles of time covered by at least one child per comparable group. `by_operation` splits
-  these measurements by child operation, with unlike siblings under `mixed`.
+  these measurements by child operation, with unlike siblings under `mixed`. The timing of mixed
+  operations or a single comparable group of tools is descriptive, not a finding on its own. Explicit
+  failures and repeated tools are still checked separately.
 
 `prefixwise.execution.analyze(loaded)` returns the three sections and `findings` without reading a file.
 The loader returns `duration_ns` and `timing_invalid` per record, and `siblings_start_ns` relative to a
