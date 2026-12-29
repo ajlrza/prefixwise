@@ -49,7 +49,7 @@ def chat(n, parent=None, prompt=None, cached=None, trace=1, **attrs):
 
 def verdict(cause, legit=None, avoidable=0):
     out = {"prefixwise__cache__cause": cause, "prefixwise__cache__avoidable_tokens": avoidable,
-           "prefixwise__request_id": MARK, "prefixwise__session_id": MARK}
+           "prefixwise__session_id": MARK}
     return out if legit is None else {**out, "prefixwise__cache__legit": legit}
 
 
@@ -309,6 +309,29 @@ def test_a_missing_or_repeated_request_id_abstains(tmp_path):
         assert set(gaps(report)) - {"flat_ledger"} in ({"missing_identity"}, {"duplicate_id"})
     alone = read(tmp_path, {**waste(0, "volatile_system", 800), "request_id": None})
     assert alone["review"]["status"] == ABSTAIN and gaps(alone)["missing_identity"] == 1
+
+
+def test_a_cause_without_the_verdict_count_does_not_clear_the_workload(tmp_path):
+    for attrs in ({}, {"prefixwise__cache__legit": False}):
+        partial = chat(1, None, 4000, 0, prefixwise__cache__cause="history_edit", **attrs)
+        r = read(tmp_path, otlp(partial))["review"]
+        assert (r["status"], r["requests"]["judged"], r["requests"]["invalid"]) == (ABSTAIN, 0, 1)
+        assert not r["findings"] and trace_file.CLEAR_TEXT not in r["notes"]
+
+
+def test_an_unrecognized_cause_does_not_rule_out_avoidable_tokens(tmp_path):
+    report = read(tmp_path, waste(1, MARK, 3000, prompt_tokens=4000))
+    r = report["review"]
+    assert r["status"] == ABSTAIN and r["requests"]["undetermined"] == 1 and not r["findings"]
+    assert "not enough evidence to rank a cause or rule out avoidable tokens" in render(report)
+
+
+def test_two_distinct_spans_can_repeat_one_request_id(tmp_path):
+    attrs = {**verdict("history_edit", False, 3000), "prefixwise__request_id": MARK}
+    report = read(tmp_path, otlp(chat(1, None, 4000, 0, **attrs), chat(2, None, 4000, 0, trace=2, **attrs)))
+    assert gaps(report) == {"duplicate_id": 1}
+    assert report["review"]["status"] == ABSTAIN and not report["review"]["findings"]
+    assert MARK not in render(report)
 
 
 def test_a_model_call_reported_by_two_spans_is_counted_once_from_the_innermost(tmp_path):

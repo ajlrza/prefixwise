@@ -147,7 +147,9 @@ calling through the Prefixwise proxy), so this can omit distinct nested calls. R
 out are counted by why: failed, attributes dropped, a count or verdict of the wrong kind or counts that contradict
 each other, no token counts, zero prompt tokens, no verdict, cause not determined. A count that is missing is not
 read as zero. If a request id or span identity is missing or repeated, parent links loop or a trace has more
-than one root, the review abstains, because a call could be counted twice or not at all.
+than one root, the review abstains, because a call could be counted twice or not at all. On spans,
+`prefixwise.request_id` is optional, but when present must be nonempty and unique across the file. A cause without
+its avoidable-token count is an incomplete verdict, not evidence of zero avoidable tokens.
 
 **What it reads.** From a span: its ids, kind, status and dropped-attribute count, `gen_ai.operation.name`,
 `gen_ai.usage.input_tokens`, `gen_ai.usage.cache_read.input_tokens`, Prefixwise's `prefixwise.cache.cause`, `.legit`

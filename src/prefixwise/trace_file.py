@@ -65,7 +65,7 @@ GAP_PLAIN = {
     "duplicate_id": "records with an id an earlier record already had",
     "cycle": "loops in the parent links",
     "several_roots": "spans without a parent in a trace that already had one",
-    "missing_identity": "records without a request id or a complete span identity",
+    "missing_identity": "missing or invalid request, trace or span ids",
     "dropped_attributes": "spans whose exporter dropped attributes",
     "unknown_operation": "records with nothing read here that says what kind of call they are",
 }
@@ -76,12 +76,10 @@ RANKED_TEXT = ("Listed by the tokens the verdicts in this file mark avoidable. T
 COUNTS_ONLY_TEXT = ("These calls carry token counts and no Prefixwise verdict. Input that was not read from the "
                     "cache includes first writes and new content, so this is not a count of avoidable tokens and "
                     "no cause is known. Run the calls through Prefixwise for a verdict before changing anything.")
-CLEAR_TEXT = ("No verdict in this file marks tokens avoidable. That covers the calls in this file, not the "
-              "workload they came from.")
+CLEAR_TEXT = "No verdict reviewed here marks tokens avoidable. That does not describe the whole workload."
 FIRST_TEXT = "Every judged call was the first of its conversation on its model, so none had anything to reuse yet."
-NOTHING_TEXT = "No model call in this file carries a Prefixwise verdict or token counts."
-UNDECIDED_TEXT = ("Nothing in this file marks tokens avoidable, but not every request could be weighed (below), "
-                  "so the file does not show that there was nothing to avoid.")
+NOTHING_TEXT = "No model call here has a usable verdict or counts to review."
+UNDECIDED_TEXT = "There is not enough evidence to rank a cause or rule out avoidable tokens."
 IDENTITY_TEXT = ("The gaps above make the identities or parent links unreliable, so a call could be counted "
                  "twice or not at all. Export the file again with each request or span in it once.")
 INNERMOST_TEXT = "Only innermost model-call spans are counted: an outer span may report the same tokens."
@@ -89,7 +87,7 @@ INNERMOST_TEXT = "Only innermost model-call spans are counted: an outer span may
 LEFT_OUT = {
     "failed": "Failed, not covered",
     "dropped": "Left out, the exporter dropped attributes from the span",
-    "invalid": "Left out, a count or a verdict is of the wrong kind or the counts contradict each other",
+    "invalid": "Left out, a count or verdict is incomplete, malformed or contradictory",
     "no_usage": "No verdict, and no prompt-token and cached-token count (not known, which is not zero)",
     "zero_usage": "No verdict, and zero prompt tokens reported (nothing to weigh)",
     "unjudged": "No Prefixwise verdict, token counts only",
@@ -209,7 +207,7 @@ def _facts(record: dict, cause, legit, prompt, cached, avoidable) -> None:
             None, MissCause.NONE.value, MissCause.FIRST_WRITE.value, MissCause.MODEL_SWITCH.value,
             MissCause.BELOW_MIN_PREFIX.value)):
         ok = False
-    if record["legit"] is False and avoidable is None:
+    if (cause is not None or legit is not None) and avoidable is None:
         ok = False
     record["invalid"] = not ok
 
@@ -220,19 +218,22 @@ def _record(layer: str, operation: str, evidence: str, failed: bool, api: str | 
             "prompt_tokens": None, "cached_tokens": None, "avoidable_tokens": None}
 
 
-def _ledger_record(row: dict, seen: set, gaps: Counter) -> dict:
-    version = row.get("schema_version")  # None on rows from before schema 3
-    _need(version is None or (_count(version) and version >= 1), "schema_version is not a ledger schema")
-    _need(version is None or version <= SCHEMA_VERSION,
-          f"the row is of ledger schema {version} and this Prefixwise reads up to {SCHEMA_VERSION}: upgrade "
-          "Prefixwise")
-    request_id = row.get("request_id")
+def _request_id(request_id, seen: set, gaps: Counter) -> None:
     if not isinstance(request_id, str) or not request_id.strip():
         gaps["missing_identity"] += 1
     elif request_id in seen:
         gaps["duplicate_id"] += 1
     else:
         seen.add(request_id)
+
+
+def _ledger_record(row: dict, seen: set, gaps: Counter) -> dict:
+    version = row.get("schema_version")  # None on rows from before schema 3
+    _need(version is None or (_count(version) and version >= 1), "schema_version is not a ledger schema")
+    _need(version is None or version <= SCHEMA_VERSION,
+          f"the row is of ledger schema {version} and this Prefixwise reads up to {SCHEMA_VERSION}: upgrade "
+          "Prefixwise")
+    _request_id(row.get("request_id"), seen, gaps)
     edge = row.get("edge")
     layer, operation = _EDGES.get(edge.split("/")[0] if valid_edge(edge) else "", ("unknown", "unknown"))
     status = row.get("status")  # None means it succeeded (docs/DATA.md)
@@ -401,6 +402,9 @@ def load(path: str, max_bytes: int = MAX_BYTES, max_records: int = MAX_RECORDS) 
                     gaps["flat_ledger"] += 1
                     record = _ledger_record(item, seen, gaps)
                 else:
+                    # A second span can carry the same verdict even when both span ids are unique.
+                    if "prefixwise.request_id" in attrs:
+                        _request_id(attrs["prefixwise.request_id"], seen, gaps)
                     parent_id = item.get("parentSpanId", "")
                     ids.append((_hex_id(item["traceId"], 32, "trace id") if "traceId" in item else None,
                                 _hex_id(item["spanId"], 16, "span id") if "spanId" in item else None,
