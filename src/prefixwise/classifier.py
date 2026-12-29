@@ -402,6 +402,9 @@ CACHE_NOT_REPORTED = ("the prompt's reusable part did not change, but the server
                       "(no prompt_tokens_details in its usage), so a hit cannot be told from a miss")
 # A turn an edge shed under load (TurnRecord.shed): its fingerprints were skipped, so it was not judged, hit or miss.
 SHED_UNDER_LOAD = "not judged: shed under load"
+# A usage log's line (gateway_import.usage_entry_of): its usage, timing and labels, and no request body, so nothing
+# was fingerprinted or compared. Not judged, hit or miss; what its usage shows follows in the row's evidence.
+NO_REQUEST_BODY = "not judged: no request body was logged"
 # A Responses turn continuing a response this proxy never saw: nothing to compare, hit or miss.
 UNSEEN_PARENT = ("previous_response_id points to a response this proxy never saw;"
                  " the cached prefix cannot be reconstructed")
