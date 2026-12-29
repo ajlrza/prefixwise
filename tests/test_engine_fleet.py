@@ -15,7 +15,7 @@ zmq = pytest.importorskip("zmq")
 from prefixwise.classifier import MissCause, RequestSnapshot, classify
 from prefixwise.engines import NOTHING, EngineFleet
 from prefixwise.proxy import PrefixwiseProxy
-from test_engine_join import BODY, NEXT, ENC, BlockRemoved, EventBatch, decoded, stored, wait_for
+from test_engine_join import BODY, NEXT, ENC, BlockRemoved, EventBatch, decoded, proxy_with, stored, wait_for
 
 
 def fleet(n=2):
@@ -196,6 +196,27 @@ def test_several_sglang_endpoints_are_refused_but_auto_is_not():
 
 
 # -- review findings: each must make no claim (or the right one) --------------------------------
+
+
+def test_the_previous_cache_held_the_needed_block_not_the_whole_prefix():
+    p, _ = proxy_with(None, [0, 16])
+    p.engine_events, p.engine_caches = fleet(), 2
+    a, b = p.engine_events.sources
+    headers = {"x-prefixwise-session-id": "s"}
+    assert p.handle("openai", dict(BODY), headers)[0]["cause"] == "first_write"
+    a.handle(decoded(stored([71, 72, 73], "s"), BlockRemoved(block_hashes=[71], medium="GPU")))
+    forward = p._forward
+
+    def second(*args, **kwargs):
+        # Rank 1 read the first block. Rank 0 still has the second, but not the first.
+        b.handle(decoded(stored([71, 72, 73, 74], "s")))
+        return forward(*args, **kwargs)
+
+    p._forward = second
+    result = p.handle("openai", dict(NEXT), headers)[0]
+    assert result["cause"] == "routing_miss"
+    assert "still held the block where this read stopped" in result["evidence"]
+    assert "2 prior blocks resident" in result["evidence"]
 
 
 def test_a_prefix_that_changed_where_the_read_stopped_is_not_a_routing_miss():
