@@ -646,10 +646,14 @@ def findings(ledger, since: float | None = None, until: float | None = None,
             **_bad_counts(ledger, since, until),
             "shed_under_load": shed,  # rows an edge did not fingerprint under load: not judged (collector.ingest_shed)
             # rows from a usage log's lines, which hold no request body: not judged (gateway_import.record_usage_only)
-            "usage_only": bare,
+            **({"usage_only": bare} if bare else {}),
             "unexplained_share": unexplained_share(ledger, since, until),
             "observed_lifetimes": observed_lifetimes(ledger, since, until),
             "tasks": task_costs(ledger, since, until)}
+    if bare and (found["cached_count_missing"] or found["impossible_counts"]):
+        # The stored zero for a missing count is not a measurement. Neither the rate nor the split is known.
+        summary["cache_hit_rate"] = summary["cache_hit_rate_if_fixed"] = None
+        found["bill"] = None
     from .next_step import first_change
     return {"first": first_change(found), **found}
 
@@ -853,7 +857,7 @@ def _not_judged(f: dict) -> int:
 def _none_judged(f: dict) -> bool:
     """Every answered request was logged without its body (`usage_only`): no prompt was seen at all."""
     s = f["summary"]
-    return bool(f.get("usage_only")) and f["usage_only"] >= (s.get("requests") or 0) - (s.get("requests_failed") or 0)
+    return bool(f.get("usage_only")) and f["usage_only"] == s["requests"]
 
 
 def no_waste_line(f: dict) -> str:
@@ -1267,6 +1271,8 @@ def render_share(f: dict, since_label: str | None = None) -> str:
     notes = []
     if s["requests_priced"] and s["requests_priced"] < s["requests"]:
         notes.append(f"{s['requests_priced']} of {s['requests']} requests priced")
+    if f.get("usage_only") and s["cache_hit_rate"] is None and s["requests_priced"]:
+        notes.append("estimate with incomplete or inconsistent cache counts")
     if f.get("approximate_prices"):
         notes.append("priced at a related model's rate: " + ", ".join(f"{m} as {k}" for m, k in f["approximate_prices"]))
     ended = f.get("expired_prices") or []

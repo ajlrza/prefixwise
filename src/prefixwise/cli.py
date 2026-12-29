@@ -1280,7 +1280,7 @@ def _import_gateway(log_path: str, ledger_path: str, args, since: float | None) 
             "skipped_known": 0, "duplicates": dups, "unreadable": 0,
             "first": max(min(first), since or 0) if first else None,  # the window, not before it
             "last": max(last) if last else None, "failed": st["failed"] + bare["failed"],
-            "usage_only": bare["imported"]}
+            **({"usage_only": bare["imported"]} if bare["imported"] else {})}
 
 
 def cmd_request(args) -> int:

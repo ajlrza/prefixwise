@@ -295,6 +295,12 @@ def _logged_usage(raw: dict, response) -> dict | None:
         return None
     if usage_problem(usage):
         return None
+    for counts in (usage, usage.get("prompt_tokens_details"), usage.get("input_tokens_details")):
+        if counts is not None and not isinstance(counts, dict):
+            return None
+        for key, value in (counts or {}).items():
+            if key.endswith("_tokens") and (isinstance(value, bool) or isinstance(value, float) and not value.is_integer()):
+                return None  # int() would silently turn these into counts
     if "prompt_tokens" in usage and not isinstance(usage.get("prompt_tokens_details"), dict):
         beside = {name: usage[key] for name, key in (("cached_tokens", "cache_read_input_tokens"),
                                                      ("cache_write_tokens", "cache_creation_input_tokens"))
@@ -334,22 +340,33 @@ def usage_entry_of(raw, where: str = "") -> dict | None:
             return None
     logged_end = _get(raw, END_KEYS)
     end = parse_time(logged_end)
-    if end is None and logged_end is not None and not isinstance(logged_end, str):
-        return None  # (an end time that is a number and no time: NaN, Infinity, too large)
+    if logged_end is not None and end is None:
+        return None
     if end is None:
-        ms, s = _get(raw, LATENCY_MS_KEYS), _get(raw, LATENCY_S_KEYS)
-        end = start + (float(ms) / 1000.0 if _finite(ms) else float(s) if _finite(s) else 0.0)
+        ms, seconds = _get(raw, LATENCY_MS_KEYS), _get(raw, LATENCY_S_KEYS)
+        duration = ms if ms is not None else seconds
+        if duration is not None:
+            if not _finite(duration):
+                return None
+            end = start + (duration / 1000.0 if ms is not None else duration)
+    if end is not None and end < start:
+        end = None  # clocks out of order: keep the usage without claiming a latency
+    # A malformed time must not become a measured zero or break the report's date range.
+    if not -62135596800 <= start <= (end if end is not None else start) < 253402300800:
+        return None
     from .proxy import _CONTROL, _short_id
+    if not _short_id(model) or _CONTROL.search(model):
+        return None
     headers = owner_headers(raw)
     labels = {}
     for label, (header, field) in LABEL_KEYS.items():  # ids as the proxy takes them: a usable string, else none
         value = _short_id(headers.get(header) or _get(raw, (field,)))
         labels[label] = value if value and not _CONTROL.search(value) else None
     rid = _get(raw, ID_KEYS)
-    return {"start": start, "end": max(start, end), "model": model.strip(), "provider": provider, "usage": usage,
+    return {"start": start, "end": start if end is None else end, "model": model.strip(), "provider": provider, "usage": usage,
             **labels, "headers": headers, "status": status, "id": rid if isinstance(rid, str) and rid else None,
             "repeats": 0,  # how many more lines logged this same request (read_log_counts)
-            "timed": _get(raw, END_KEYS + LATENCY_MS_KEYS + LATENCY_S_KEYS) is not None, "line": where}
+            "timed": end is not None, "line": where}
 
 
 def read_log(path: str | os.PathLike) -> tuple[list[dict], int]:
@@ -385,7 +402,7 @@ def read_log_counts(path: str | os.PathLike,
                     continue
                 try:
                     raw = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     bad += 1
                     continue
                 try:

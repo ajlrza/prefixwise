@@ -158,7 +158,11 @@ def test_a_line_without_a_cached_count_says_so_and_claims_no_read(tmp_path, monk
     _import(tmp_path, monkeypatch, capsys, [_line(prompt_tokens_details=...), _line(prompt_tokens_details=None)])
     rows = _rows(tmp_path, "cached_tokens, evidence")
     assert rows == [(0, f"{NO_REQUEST_BODY}; {NO_CACHED_COUNT}")] * 2
-    assert findings(Ledger(str(tmp_path / "prefixwise-gateway.db")))["cached_count_missing"] == 2
+    f = findings(Ledger(str(tmp_path / "prefixwise-gateway.db")))
+    assert f["cached_count_missing"] == 2 and f["summary"]["cache_hit_rate"] is None
+    main(["report", "--ledger", "prefixwise-gateway.db", "--share"])
+    out = capsys.readouterr().out
+    assert "cache hit rate unknown" in out and "estimate" in out and "100% new input" not in out
 
 
 def test_more_cached_tokens_than_prompt_tokens_is_recorded_and_flagged(tmp_path, monkeypatch, capsys):
@@ -173,6 +177,9 @@ def test_more_cached_tokens_than_prompt_tokens_is_recorded_and_flagged(tmp_path,
 @pytest.mark.parametrize("line", [
     _line(model=...), _line(model=""), _line(model="   "), _line(model=7), _line(model=["gpt-6-sol"]),
     _line(start_time=...), _line(start_time="yesterday"), _line(start_time=True), _line(start_time=10 ** 400),
+    _line(model="z" * 100000), _line(start_time=1e90), _line(end_time="yesterday"),
+    _line(end_time=..., latency_ms=True), _line(prompt_tokens=True), _line(completion_tokens=1.2),
+    _line(prompt_tokens_details={"cached_tokens": True}),
     _line(end_time=float("nan")), _line(end_time=float("inf")),
     _line(prompt_tokens=...), _line(prompt_tokens=0), _line(prompt_tokens=None), _line(prompt_tokens="many"),
     _line(prompt_tokens=[5600]), _line(prompt_tokens={"n": 5600}), _line(prompt_tokens=-5600),
@@ -239,6 +246,11 @@ def test_a_line_logged_twice_is_counted_once(tmp_path, monkeypatch, capsys):
     assert len(_rows(tmp_path, "id")) == 5
 
 
+def test_backwards_clock_does_not_imply_zero_latency():
+    e = _one(_line(end_time=T0 - 1))
+    assert not e["timed"] and e["end"] == e["start"] == T0
+
+
 def test_a_folder_of_logs_counts_a_line_two_files_share_once(tmp_path):
     folder = tmp_path / "logs"
     folder.mkdir()
@@ -272,7 +284,7 @@ def test_a_mixed_log_gives_its_logged_requests_the_rows_they_had(seed, tmp_path,
         assert main(["import", "gateway", "--path", str(log), "--ledger", f"{name}.db", "--json"]) == 0
         counts[name] = json.loads(capsys.readouterr().out)
     alone, both = counts["full"], counts["mixed"]
-    assert "usage_only" in alone and alone["usage_only"] == 0 and both["usage_only"] == len(full)
+    assert "usage_only" not in alone and both["usage_only"] == len(full)
     assert both["imported"] == alone["imported"] + len(full) and both["failed"] == alone["failed"]
     replayed = [r for r in _rows(tmp_path, columns + ", detail", "mixed.db") if r[-1] != "usage_only"]
     assert replayed == _rows(tmp_path, columns + ", detail", "full.db") and len(replayed) == len(full)
@@ -371,7 +383,7 @@ def test_a_log_of_logged_requests_alone_reads_as_it_did(tmp_path, monkeypatch, c
     out = capsys.readouterr().out
     assert "About these numbers: every logged request was replayed through the proxy's own pipeline" in out
     assert "Not judged" not in out and "request body" not in out and "--by model" not in out
-    assert findings(Ledger(str(tmp_path / "prefixwise-gateway.db")))["usage_only"] == 0
+    assert "usage_only" not in findings(Ledger(str(tmp_path / "prefixwise-gateway.db")))
 
 
 def test_a_log_with_no_usable_line_says_what_a_line_needs(tmp_path, monkeypatch, capsys):
