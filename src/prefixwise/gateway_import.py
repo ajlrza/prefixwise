@@ -32,6 +32,24 @@ a response with usage.
 
 Prompt text is read from the log to fingerprint it and is never stored: the ledger holds the same
 hashes, counts and verdicts as the proxy's.
+
+A line with no request body (a gateway's usage or spend log: LiteLLM's StandardLoggingPayload is one) cannot be
+replayed: nothing of its prompt is there to fingerprint. It is still a request with tokens, a cost and timings, so
+it is recorded as a row that was not judged (usage_entry_of, record_usage_only): cause `unknown`, detail
+`usage_only`, no avoidable tokens, and evidence that says no request body was logged. Such a line needs a start
+time (the names above), a model and usage with prompt tokens:
+
+  model          model
+  usage          usage (an object), else the response's usage, else metadata.usage_object (LiteLLM), else the line's
+                 own counts: prompt_tokens, completion_tokens, input_tokens, output_tokens, cached_tokens,
+                 cache_read_input_tokens, cache_creation_input_tokens, prompt_tokens_details, input_tokens_details
+  session        the logged X-Prefixwise-Session-Id header, else session_id   (the agent likewise: agent_id)
+  request id     id, request_id   (with the start time and the usage, what tells a line logged twice)
+  skipped        cache_hit true: answered from the gateway's own response cache, it reached no provider
+
+and reads the end time, the status and the owner by the names above. Not read: the log's own cost (dollars are the
+price table's, as for every row), a trace id (LiteLLM's is a new id for each call that names no session), and a
+`messages` list (it is not the body that was sent).
 """
 
 from __future__ import annotations
@@ -55,6 +73,13 @@ HEADER_KEYS = ("request_headers", "headers")
 TTFT_MS_KEYS = ("ttft_ms", "time_to_first_token_ms")
 FIRST_BYTE_KEYS = ("completion_start_time", "completionstarttime", "first_token_time")
 STATUS_KEYS = ("status", "status_code")
+# A line with no request body (usage_entry_of): its model, its usage object, or its own counts, and its id.
+MODEL_KEYS = ("model",)
+USAGE_KEYS = ("usage",)
+COUNT_KEYS = ("prompt_tokens", "completion_tokens", "input_tokens", "output_tokens", "cached_tokens",
+              "cache_read_input_tokens", "cache_creation_input_tokens", "prompt_tokens_details", "input_tokens_details")
+ID_KEYS = ("id", "request_id")
+LABEL_KEYS = {"session": ("x-prefixwise-session-id", "session_id"), "agent": ("x-prefixwise-agent-id", "agent_id")}
 EDGE = "import-gateway"  # the edge an imported row is recorded as (GLOSSARY.md: Edge)
 
 
@@ -249,13 +274,109 @@ def entry_of(raw, where: str = "") -> dict | None:
             "line": where}
 
 
+def _logged_usage(raw: dict, response) -> dict | None:
+    """The usage of a line with no request body, as the pricing functions read a provider's: the first of the line's
+    `usage` object, its response's, LiteLLM's metadata.usage_object, and the line's own counts (COUNT_KEYS). None
+    when it has none, or one whose counts are not counts (pricing.usage_problem).
+
+    A gateway's merged shape (OpenAI's prompt_tokens with Anthropic's cache_read_input_tokens and
+    cache_creation_input_tokens beside it, as LiteLLM reports Claude's usage) is read as OpenAI's, whose
+    prompt_tokens includes the cached tokens: where it has no prompt_tokens_details, those two are its cached and
+    written tokens."""
+    from .pricing import usage_problem
+    metadata = _json(_get(raw, ("metadata",)))
+    lowered = {str(k).lower(): v for k, v in raw.items()}
+    for usage in (_json(_get(raw, USAGE_KEYS)), response.get("usage") if isinstance(response, dict) else None,
+                  metadata.get("usage_object") if isinstance(metadata, dict) else None,
+                  {k: lowered[k] for k in COUNT_KEYS if lowered.get(k) is not None}):
+        if isinstance(usage, dict) and usage:
+            break
+    else:
+        return None
+    if usage_problem(usage):
+        return None
+    for counts in (usage, usage.get("prompt_tokens_details"), usage.get("input_tokens_details")):
+        if counts is not None and not isinstance(counts, dict):
+            return None
+        for key, value in (counts or {}).items():
+            if key.endswith("_tokens") and (isinstance(value, bool) or isinstance(value, float) and not value.is_integer()):
+                return None  # int() would silently turn these into counts
+    if "prompt_tokens" in usage and not isinstance(usage.get("prompt_tokens_details"), dict):
+        beside = {name: usage[key] for name, key in (("cached_tokens", "cache_read_input_tokens"),
+                                                     ("cache_write_tokens", "cache_creation_input_tokens"))
+                  if usage.get(key) is not None}
+        if beside:
+            usage = dict(usage, prompt_tokens_details=beside)
+    return usage
+
+
+def usage_entry_of(raw, where: str = "") -> dict | None:
+    """One logged line with no request body (a usage or spend log's: the field names in this module's docstring), as
+    record_usage_only takes it: start, end, timed, model, provider, usage, session, agent, headers, status, id,
+    repeats, line (`where`). None when the line has a request body (it is entry_of's to read, or to refuse), no
+    start time or no model, was answered from the gateway's own response cache (it reached no provider), or
+    carries no usage with prompt tokens (a line that says its call failed needs none: its row is a failure's)."""
+    if not isinstance(raw, dict) or isinstance(_json(_get(raw, REQUEST_KEYS)), dict):
+        return None
+    start, model, logged = parse_time(_get(raw, START_KEYS)), _get(raw, MODEL_KEYS), _get(raw, STATUS_KEYS)
+    try:
+        status = _status(logged)
+    except ValueError:  # (a number that is no status: refused)
+        return None
+    if start is None or not isinstance(model, str) or not model.strip() or _get(raw, ("cache_hit",)) is True:
+        return None
+    usage, provider = {}, "openai"
+    if not _failed(logged, None):
+        if status >= 400:  # a status in other words ("started", "pending"): not a call's end
+            return None
+        from .pricing import breakdown, completion_tokens_of, normalize_usage
+        usage = _logged_usage(raw, _json(_get(raw, RESPONSE_KEYS)))
+        provider = _provider({}, {}, {"usage": usage or {}})  # by the usage's shape: Anthropic's, else OpenAI's
+        try:  # every count the row is made of (record_usage_only) is read here: one of the wrong type is no usage
+            if usage is None or normalize_usage(provider, usage)[0] <= 0:
+                return None
+            breakdown(provider, usage), completion_tokens_of(provider, usage)
+        except (AttributeError, OverflowError, TypeError, ValueError):
+            return None
+    logged_end = _get(raw, END_KEYS)
+    end = parse_time(logged_end)
+    if logged_end is not None and end is None:
+        return None
+    if end is None:
+        ms, seconds = _get(raw, LATENCY_MS_KEYS), _get(raw, LATENCY_S_KEYS)
+        duration = ms if ms is not None else seconds
+        if duration is not None:
+            if not _finite(duration):
+                return None
+            end = start + (duration / 1000.0 if ms is not None else duration)
+    if end is not None and end < start:
+        end = None  # clocks out of order: keep the usage without claiming a latency
+    # A malformed time must not become a measured zero or break the report's date range.
+    if not -62135596800 <= start <= (end if end is not None else start) < 253402300800:
+        return None
+    from .proxy import _CONTROL, _short_id
+    if not _short_id(model) or _CONTROL.search(model):
+        return None
+    headers = owner_headers(raw)
+    labels = {}
+    for label, (header, field) in LABEL_KEYS.items():  # ids as the proxy takes them: a usable string, else none
+        value = _short_id(headers.get(header) or _get(raw, (field,)))
+        labels[label] = value if value and not _CONTROL.search(value) else None
+    rid = _get(raw, ID_KEYS)
+    return {"start": start, "end": start if end is None else end, "model": model.strip(), "provider": provider, "usage": usage,
+            **labels, "headers": headers, "status": status, "id": rid if isinstance(rid, str) and rid else None,
+            "repeats": 0,  # how many more lines logged this same request (read_log_counts)
+            "timed": end is not None, "line": where}
+
+
 def read_log(path: str | os.PathLike) -> tuple[list[dict], int]:
     """(entries, lines that could not be used). See read_log_counts."""
     entries, bad, _ = read_log_counts(path)
     return entries, bad
 
 
-def read_log_counts(path: str | os.PathLike) -> tuple[list[dict], int, list[int]]:
+def read_log_counts(path: str | os.PathLike,
+                    usage_only: list | None = None, *, trace: list | None = None) -> tuple[list[dict], int, list[int]]:
     """(entries, lines that could not be used, and for each line that repeats a request already read,
     the index in entries of the request it repeats). Each entry: start, end, provider, body, response, headers, status, line. A directory
     reads every *.jsonl / *.json file in it, in name order. A request logged twice (a shipper that
@@ -263,11 +384,19 @@ def read_log_counts(path: str | os.PathLike) -> tuple[list[dict], int, list[int]
     response id, the start time and the request body are all equal: an id alone is not enough (a
     gateway's response cache answers later requests with the stored id, and some servers number their
     responses from zero each run). Of two such lines, the one whose response reports usage is kept.
-    A response with no id cannot be told from another, so it is always kept."""
+    A response with no id cannot be told from another, so it is always kept.
+
+    With `usage_only` (a list), a line that is no entry but a usage log's (usage_entry_of) is appended to it and
+    not counted as unusable. One logged twice (the same id, start time and usage) is appended once, and counted
+    on the first (`repeats`); without an id it is always kept.
+
+    If given, `trace` collects block observations among rejected lines of a single file. They remain
+    skipped for replay, even in a mixed file."""
     p = Path(path)
     files = sorted(f for f in p.iterdir() if f.suffix in (".jsonl", ".json")) if p.is_dir() else [p]
     entries, bad, repeated = [], 0, []
     seen: dict = {}  # (response id, start, hash of the body) -> index in entries
+    seen_usage: dict = {}  # (id, start, the usage) -> the usage-only line first read with them
     for f in files:
         with open(f, encoding="utf-8") as fh:
             for n, line in enumerate(fh, 1):
@@ -276,14 +405,32 @@ def read_log_counts(path: str | os.PathLike) -> tuple[list[dict], int, list[int]
                     continue
                 try:
                     raw = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     bad += 1
                     continue
                 try:
                     entry = entry_of(raw, f"{f.name}:{n}")
                 except Exception:  # noqa: BLE001 - a line built to break the reader is a bad line, not a crash
                     entry = None
+                if entry is None and usage_only is not None:
+                    try:
+                        line_usage = usage_entry_of(raw, f"{f.name}:{n}")
+                    except Exception:  # noqa: BLE001 - as above
+                        line_usage = None
+                    if line_usage is not None:
+                        same = (line_usage["id"], line_usage["start"],
+                                json.dumps(line_usage["usage"], sort_keys=True, default=str))
+                        if line_usage["id"] and same in seen_usage:
+                            seen_usage[same]["repeats"] += 1
+                            continue
+                        seen_usage[same] = line_usage
+                        usage_only.append(line_usage)
+                        continue
                 if entry is None:
+                    if trace is not None and f == p:
+                        from .block_trace import trace_entry
+                        if observation := trace_entry(raw, n):
+                            trace.append(observation)
                     bad += 1
                     continue
                 rid = entry["response"].get("id")
@@ -324,6 +471,61 @@ def pipeline(ledger_path: str | None = None, *, collector=None, engine: str | No
                             collector_url="", prices=prices, azure_deployments="", collector=collector)
     proxy.edge = EDGE
     return proxy
+
+
+def record_usage_only(entries: list[dict], ledger_path: str, *, prices: str | None = None) -> dict:
+    """Write usage-only lines (usage_entry_of) to the ledger, each at its own time, as rows that were not judged.
+
+    Such a line has what a turn an edge shed under load has (Collector.ingest_shed): its usage, timing and labels,
+    and no fingerprints. It is recorded the same way: its tokens and cost, so spend and the share read from the
+    cache stay whole, cause `unknown`, nothing avoidable, detail `usage_only`, and evidence that says no request
+    body was logged and what the usage shows (classifier.NO_REQUEST_BODY: the report counts such rows apart and
+    leaves them out of the misses of unknown cause). A line whose call failed is a failed request's row, as the
+    proxy's. Returns counts: imported, failed, first and last (the earliest start and latest end recorded)."""
+    import uuid
+
+    from .classifier import NO_CACHED_COUNT, NO_REQUEST_BODY
+    from .ledger import Ledger, LedgerEntry
+    from .pricing import (PriceTable, breakdown, cache_reported, completion_tokens_of, normalize_usage,
+                          write_12h_reported)
+    from .proxy import owner_of
+    stats = {"imported": 0, "failed": 0, "first": None, "last": None}
+    if not entries:  # (a log of logged requests alone: the ledger is not opened again)
+        return stats
+    table = PriceTable.load(prices)
+    ledger = Ledger(ledger_path, writer=True)
+    try:
+        for e in entries:
+            provider, usage, model = e["provider"], e["usage"], e["model"]
+            common = dict(session_id=e["session"] or "default", agent_id=e["agent"] or "proxy", provider=provider,
+                          model=model, avoidable_tokens=0, avoidable_cost=None, request_id=str(uuid.uuid4()),
+                          status=e["status"], latency_ms=(e["end"] - e["start"]) * 1000.0 if e["timed"] else None,
+                          **owner_of(e["headers"]), edge=EDGE)
+            if e["status"] >= 400:
+                ledger.record(LedgerEntry(cause=None, prompt_tokens=0, cached_tokens=0, error=f"http_{e['status']}",
+                                          **common), at=ended(e))
+                stats["failed"] += 1
+                continue
+            prompt, cached = normalize_usage(provider, usage)
+            parts = breakdown(provider, usage)
+            shows = (f": {cached} of {prompt} prompt tokens were read from the cache"
+                     if cache_reported(provider, usage, model) else f"; {NO_CACHED_COUNT}")
+            entry = LedgerEntry(
+                cause="unknown", legit=None, prompt_tokens=prompt, cached_tokens=cached,
+                completion_tokens=completion_tokens_of(provider, usage), **table.cost_fields(model, provider, usage),
+                uncached_tokens=parts.uncached_input, cache_write_tokens=parts.writes,
+                cache_write_12h_tokens=write_12h_reported(provider, usage), detail="usage_only",
+                evidence=NO_REQUEST_BODY + shows, **common)
+            if entry.cost is not None:
+                entry.price_as_of = table.as_of
+            ledger.record(entry, at=ended(e))
+            stats["imported"] += 1
+            stats["first"] = e["start"] if stats["first"] is None else min(stats["first"], e["start"])
+            stats["last"] = ended(e) if stats["last"] is None else max(stats["last"], ended(e))
+        ledger.flush()  # imported means committed
+    finally:
+        ledger.close()
+    return stats
 
 
 class Replay:

@@ -322,6 +322,8 @@ def _report_session(led, session: str, as_json: bool, since: float | None = None
         return 0
     from .classifier import CACHE_NOT_REPORTED
     blind = {t["turn"] for t in turns if (t.get("evidence") or "").startswith(CACHE_NOT_REPORTED)}  # the server gave no count
+    missing = {t["turn"] for t in turns if t.get("detail") == "usage_only" and t["hit_rate"] is None}
+    blind.update(missing)
     prompt = sum(t["prompt_tokens"] or 0 for t in turns)
     cached = sum(t["cached_tokens"] or 0 for t in turns)
     avoidable = sum(t["avoidable_tokens"] or 0 for t in turns)
@@ -330,13 +332,13 @@ def _report_session(led, session: str, as_json: bool, since: float | None = None
     models = sorted({t["model"] for t in turns if t.get("model")})
     agents = sorted({t["agent_id"] for t in turns if t.get("agent_id")})
     print(f"Session {sid}: {len(turns)} requests, {_fmt_int(prompt)} prompt tokens, "
-          f"cache hit rate {'not reported by the server' if blind else _fmt_pct(cached / prompt) if prompt else '-'}, "
+          f"cache hit rate {'unknown' if missing else 'not reported by the server' if blind else _fmt_pct(cached / prompt) if prompt else '-'}, "
           f"{_fmt_int(avoidable)} avoidable" + (f", cost {_fmt_usd(cost)}" if priced else "")
           + (f" ({len(priced)} of {len(turns)} priced)" if priced and len(priced) < len(turns) else "")
           + (f"   ({', '.join(models)})" if len(models) == 1 else ""))
     from .findings import BILL_PARTS, bill_line, floor_advice
     split = [t for t in turns if t.get("cost_cache_read") is not None]
-    if split:
+    if split and not missing:
         b = {k: sum(t[f"cost_{k}"] or 0 for t in split) for k, _ in BILL_PARTS}
         b.update(total=sum(b.values()), requests=len(split), requests_priced=len(priced))
         for line in (bill_line(b), floor_advice(b)):
@@ -449,6 +451,10 @@ def cmd_report(args) -> int:
     args.by = args.by or "cause"
     summary = led.summary(since=since, until=until)
     rows = led.rollup(args.by, since=since, until=until)[: args.limit]
+    # The legacy rollup has no coverage column per group. Do not present partial counts as hit rates.
+    incomplete = found.get("usage_only") and found["summary"]["cache_hit_rate"] is None
+    if incomplete:
+        summary["cache_hit_rate"] = None
     if args.json:
         print(json.dumps({"findings": found, "summary": summary, "by": args.by, "rows": rows}, indent=2))
         return 0
@@ -501,7 +507,7 @@ def cmd_report(args) -> int:
     empty = _EMPTY_GROUP.get(args.by, "(none)")
     print(_table([[r[args.by] if r[args.by] is not None else empty, _fmt_int(r["requests"]),
                    _fmt_int(r["prompt_tokens"]), _fmt_pct(r["cached_tokens"] / r["prompt_tokens"])
-                   if r["prompt_tokens"] else "-", _fmt_int(r["avoidable_tokens"]),
+                   if r["prompt_tokens"] and not incomplete else "-", _fmt_int(r["avoidable_tokens"]),
                    _fmt_int(r["waste_requests"]), _fmt_int(r["tokens_per_successful_task"]),
                    _fmt_usd(r["cost"]) if r["priced_requests"] else "-",
                    _fmt_usd(r["avoidable_cost"]) if r["priced_requests"] else "-"]
@@ -1226,6 +1232,10 @@ def cmd_import(args) -> int:
         stats = _import_gateway(os.path.expanduser(args.path), path, args, since)
         if stats is None:
             return 1
+        if stats.get("source") == "block_trace":
+            from .block_trace import render
+            print(json.dumps(stats, indent=2) if args.json else render(stats))
+            return 0
         led = Ledger(path)
     else:
         root = os.path.expanduser(args.path or home)
@@ -1280,6 +1290,8 @@ def cmd_import(args) -> int:
         for r in rows:
             cost = f"${r['cost_usd']:,.2f}" if r["cost_usd"] is not None else "-"
             hit = f"{r['cache_hit_rate']:.0%}" if r["cache_hit_rate"] is not None else "-"
+            if found.get("usage_only") and found["summary"]["cache_hit_rate"] is None:
+                hit = "-"
             print(f"  {r['agent']:<30} {r['requests']:>6,} requests  {hit:>4} from cache  {cost:>10}")
     with led.reader() as conn:
         unpriced = [m for (m,) in conn.execute(
@@ -1288,11 +1300,23 @@ def cmd_import(args) -> int:
             (window["since"], window["until"]))]
     if unpriced:
         print(f"\nNo prices for {', '.join(unpriced)}: add rates with PREFIXWISE_PRICES (see `prefixwise prices`).")
+    bare = stats.get("usage_only") or 0  # a gateway log's lines with no request body: recorded, not judged
     if gateway:
-        print("\nAbout these numbers: every logged request was replayed through the proxy's own pipeline on the "
-              "log's clock, so each verdict is the one the proxy would have given live; prompts were read to "
-              "fingerprint them and are not stored. Without a conversation id in the log, a user's conversations "
-              "share one session. Dollars are list prices from the dated table unless --prices gives yours.")
+        about = []
+        if bare < stats["imported"]:
+            about.append(f"every logged request{' that has its body' if bare else ''} was replayed through the "
+                         "proxy's own pipeline on the log's clock, so each verdict is the one the proxy would have "
+                         "given live; prompts were read to fingerprint them and are not stored. Without a "
+                         "conversation id in the log, a user's conversations share one session.")
+        if bare:
+            about.append(f"{bare:,} request{' was' if bare == 1 else 's were'} logged without a request body, so "
+                         "nothing of their prompts was compared and they were not judged: their rows hold the log's "
+                         "token counts, cache reads and timings, and no cause. For causes, import a log that has "
+                         "each request's body and its response, or record the traffic live (`prefixwise serve`, "
+                         "the LiteLLM callback).")
+        about.append("Dollars are list prices from the dated table unless --prices gives yours"
+                     + ("; the log's own cost is not read." if bare else "."))
+        print("\nAbout these numbers: " + " ".join(about))
     else:
         print("\nAbout these numbers: they come from the logs, which hold each response's usage and what changed "
               "between requests, not the prompt itself, so causes are inferred and a miss the log cannot explain is "
@@ -1300,22 +1324,45 @@ def cmd_import(args) -> int:
               "usage is worth, not what you paid.")
     print(f"\nLedger: {path}. The import keeps its own ledger, so read it with --ledger:\n"
           f"  prefixwise report --ledger {path} --detail\n"
-          f"  prefixwise report --ledger {path} --session latest")
+          f"  prefixwise report --ledger {path} --session latest"
+          + (f"\n  prefixwise report --ledger {path} --by model      (or session_id, team: where the tokens went)"
+             if bare else ""))
     return 0
 
 
 def _import_gateway(log_path: str, ledger_path: str, args, since: float | None) -> dict | None:
-    """Read a gateway's JSON Lines request log and replay it into the ledger (prefixwise.gateway_import)."""
-    from .gateway_import import ended, read_log_counts, replay
+    """Read a gateway's JSON Lines request log and replay it into the ledger (prefixwise.gateway_import). Its lines
+    with no request body (a usage log's) cannot be replayed: they are recorded as rows that were not judged."""
+    from .gateway_import import ended, read_log_counts, record_usage_only, replay
 
-    entries, bad, repeated = read_log_counts(log_path)
-    # A repeat is in the window when the request it repeats is.
-    dups = sum(1 for i in repeated if since is None or ended(entries[i]) >= since)
+    usage: list = []
+    trace: list = []
+    entries, bad, repeated = read_log_counts(log_path, usage_only=usage, trace=trace)
+    if not entries and not usage and trace:
+        from .block_trace import summarize
+        if since is not None or args.append or args.engine or args.prices or args.ledger:
+            print("prefixwise: a block trace is read-only and its timestamps only order requests; "
+                  "omit --since, --append, --engine, --prices and --ledger", file=sys.stderr)
+            return None
+        skipped = bad - len(trace)
+        if skipped:
+            print(f"prefixwise: skipped {skipped} line(s) without a valid timestamp, input_length, "
+                  "output_length or hash_ids, or with invalid cache or block metadata", file=sys.stderr)
+        return summarize(trace, skipped)
+    if trace:
+        print(f"prefixwise: {len(trace)} block trace line(s) among the skipped lines; "
+              "use a separate file to summarize their prefixes", file=sys.stderr)
     # The window holds the requests that ended at or after --since: a request is recorded when it ends.
+    usage = [u for u in usage if since is None or ended(u) >= since]
+    # A repeat is in the window when the request it repeats is.
+    dups = sum(1 for i in repeated if since is None or ended(entries[i]) >= since) + sum(u["repeats"] for u in usage)
     in_window = [e for e in entries if since is None or ended(e) >= since]
-    if not in_window:
-        print(f"prefixwise: no usable requests in {log_path}" + (f" ({bad} lines without a request body, a "
-              "response or a start time)" if bad else ""), file=sys.stderr)
+    # What a usable line is, in either form.
+    needs = ("a request (its body, a response and a start time) nor a usage log's line (a model, token counts and "
+             "a start time)")
+    if not in_window and not usage:
+        print(f"prefixwise: no usable requests in {log_path}"
+              + (f" ({bad} lines that are neither {needs})" if bad else ""), file=sys.stderr)
         return None
     if os.path.exists(ledger_path) and not getattr(args, "append", False):
         print(f"prefixwise: {ledger_path} exists; importing a log into it again would count its requests "
@@ -1327,8 +1374,8 @@ def _import_gateway(log_path: str, ledger_path: str, args, since: float | None) 
         before = conn.execute("SELECT COALESCE(MAX(id), 0) FROM entries").fetchone()[0]
     # The whole log is replayed, so the first turns in the window are compared with their earlier
     # turns as live; only rows inside the window are kept.
-    st = replay(entries, ledger_path, engine=getattr(args, "engine", None),
-                prices=getattr(args, "prices", None) or os.environ.get("PREFIXWISE_PRICES"), count_since=since)
+    prices = getattr(args, "prices", None) or os.environ.get("PREFIXWISE_PRICES")
+    st = replay(entries, ledger_path, engine=getattr(args, "engine", None), prices=prices, count_since=since)
     if since is not None:
         led = Ledger(ledger_path)
         conn = led.conn  # before the lock: it commits what other Ledgers on the file have queued
@@ -1341,12 +1388,17 @@ def _import_gateway(log_path: str, ledger_path: str, args, since: float | None) 
                 conn.execute("DELETE FROM tasks WHERE task_id = ? AND NOT EXISTS "
                              "(SELECT 1 FROM entries WHERE task_id = ?)", (task, task))
             conn.commit()
+    bare = record_usage_only(usage, ledger_path, prices=prices)
     entries = in_window
     if bad:
-        print(f"prefixwise: skipped {bad} line(s) without a request body, a response or a start time", file=sys.stderr)
-    return {"logs": 1, "imported": st["imported"], "in_window": len(entries), "skipped_known": 0,
-            "duplicates": dups, "unreadable": 0, "first": max(st["first"] or entries[0]["start"], since or 0),  # the window, not before it
-            "last": st["last"] or entries[-1]["end"], "failed": st["failed"]}
+        print(f"prefixwise: skipped {bad} line(s) that are neither {needs}", file=sys.stderr)
+    first = [t for t in (st["first"] or (entries[0]["start"] if entries else None), bare["first"]) if t is not None]
+    last = [t for t in (st["last"] or (entries[-1]["end"] if entries else None), bare["last"]) if t is not None]
+    return {"logs": 1, "imported": st["imported"] + bare["imported"], "in_window": len(entries) + len(usage),
+            "skipped_known": 0, "duplicates": dups, "unreadable": 0,
+            "first": max(min(first), since or 0) if first else None,  # the window, not before it
+            "last": max(last) if last else None, "failed": st["failed"] + bare["failed"],
+            **({"usage_only": bare["imported"]} if bare["imported"] else {})}
 
 
 def cmd_request(args) -> int:
@@ -1761,7 +1813,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("source", choices=["claude-code", "codex", "gateway"],
                    help="whose logs: claude-code (~/.claude/projects), codex (~/.codex), or gateway: a JSON Lines "
                         "request log from a gateway or provider (one request per line: the body, the response "
-                        "with usage, when it started), replayed through the proxy's own pipeline")
+                        "with usage, when it started), replayed through the proxy's own pipeline; a line with "
+                        "no request body (a usage log: a model, token counts, a start time) is recorded as not "
+                        "judged")
     p.add_argument("--path", metavar="PATH", help="where the logs are (default: the agent's own folder; for "
                                                   "gateway, the log file or a folder of them)")
     p.add_argument("--engine", choices=["vllm", "sglang"],
@@ -1770,7 +1824,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--append", action="store_true",
                    help="gateway: add to an existing ledger (only for a log whose requests were not imported before)")
     p.add_argument("--since", metavar="WHEN", help="only requests after this: unix seconds, or 24h, 7d")
-    p.add_argument("--json", action="store_true", help="import counts as JSON, no report")
+    p.add_argument("--json", action="store_true", help="import counts as JSON, or for a gateway block trace "
+                   "(timestamp, input_length, output_length, hash_ids), shared prefix lengths per line, no ledger")
     p.add_argument("--ledger", help="SQLite ledger file (default: ./prefixwise-<source>.db, apart from a "
                                     "proxy's ledger so nothing is counted twice)")
     p.set_defaults(func=cmd_import)
