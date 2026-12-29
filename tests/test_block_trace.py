@@ -120,3 +120,40 @@ def test_matches_pairwise_comparison():
         earlier = [e["hash_ids"] for e in requests if e["timestamp"] < current["timestamp"]]
         assert row["shared_blocks"] == max((n for n in range(len(ids) + 1) if any(
             other[:n] == ids[:n] for other in earlier)), default=0)
+
+
+def test_only_compare_like_scopes_and_block_sizes(tmp_path, monkeypatch, capsys):
+    scopes = [{}, {"scope": "hidden"}, {"scope": "other"}, {"scope": "hidden", "block_size": 16},
+              {"scope": "hidden", "block_size": 32}, {"block_size": 16}]
+    rows = [_row(t, [1, 2], **fields) for t, fields in enumerate(scopes * 2)]
+    assert _run(tmp_path, monkeypatch, rows, "--json") == 0
+    out = capsys.readouterr().out
+    assert "hidden" not in out
+    assert [r["shared_blocks"] for r in json.loads(out)["rows"]] == [0] * 6 + [2] * 6
+
+
+def test_incomplete_or_inconsistent_metadata_never_seeds_a_match(tmp_path, monkeypatch, capsys):
+    bad = [_row(0, [1, 2], **{key: value}) for key, values in {
+        "scope": [None, "", [], 0], "block_size": [0, None, False, -1, 300, 1.5],
+        "complete": [0, 1, None, False, "true"],
+    }.items() for value in values]
+    bad.append(_row(0, [1, 2], complete=True, block_size=16))
+    assert _run(tmp_path, monkeypatch, [*bad, _row(1, [1, 2], complete=True, block_size=256)], "--json") == 0
+    stats = json.loads(capsys.readouterr().out)
+    assert (stats["skipped"], stats["requests"], stats["shared_blocks"]) == (len(bad), 1, 0)
+
+
+def test_longest_allowed_prefix_needs_no_recursion(tmp_path, monkeypatch, capsys):
+    rows = [_row(t, [0] * MAX_BLOCKS, input_length=MAX_BLOCKS) for t in (2, 1)]
+    assert _run(tmp_path, monkeypatch, rows, "--json") == 0
+    stats = json.loads(capsys.readouterr().out)
+    assert (stats["blocks"], stats["shared_blocks"]) == (2 * MAX_BLOCKS, MAX_BLOCKS)
+
+
+def test_directory_is_not_one_trace(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    for i in (1, 2):
+        (tmp_path / f"{i}.jsonl").write_text(json.dumps(_row(i, [1, 2])))
+    assert main(["import", "gateway", "--path", ".", "--json"]) == 1
+    assert "no usable requests" in capsys.readouterr().err
+    assert not list(tmp_path.glob("*.db*"))

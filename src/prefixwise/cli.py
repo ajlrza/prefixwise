@@ -1256,7 +1256,7 @@ def _import_gateway(log_path: str, ledger_path: str, args, since: float | None) 
         skipped = bad - len(trace)
         if skipped:
             print(f"prefixwise: skipped {skipped} line(s) without a valid timestamp, input_length, "
-                  "output_length, hash_ids or optional cached_tokens count", file=sys.stderr)
+                  "output_length or hash_ids, or with invalid cache or block metadata", file=sys.stderr)
         return summarize(trace, skipped)
     if trace:
         print(f"prefixwise: {len(trace)} block trace line(s) among the skipped lines; "

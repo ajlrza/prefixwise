@@ -30,24 +30,36 @@ def trace_entry(raw, line: int) -> dict | None:
         return None
     if not all(type(i) is int and -(2 ** 63) <= i < 2 ** 64 or isinstance(i, str) and 0 < len(i) <= 256 for i in ids):
         return None
+    # Only compare like units in the same namespace. Missing metadata is its own group,
+    # never a wildcard for a declared scope or size. A truncated list may not start at block 0.
+    scope, size = raw.get("scope"), raw.get("block_size")
+    if "scope" in raw and not (isinstance(scope, str) and 0 < len(scope) <= 256):
+        return None
+    if raw.get("complete", True) is not True:
+        return None
+    if "block_size" in raw:
+        if type(size) is not int or not 0 < size <= MAX_USAGE_COUNT:
+            return None
+        if len(ids) > (prompt + size - 1) // size or ("complete" in raw and len(ids) < prompt // size):
+            return None
     cached = raw.get("cached_tokens")
     if "cached_tokens" in raw and (type(cached) is not int or not 0 <= cached <= prompt):
         return None
     return {"line": line, "timestamp": at, "input_length": prompt, "output_length": output,
-            "hash_ids": ids, "cached_tokens": cached}
+            "hash_ids": ids, "cached_tokens": cached, "group": (scope, size)}
 
 
 def summarize(entries: list[dict], skipped: int) -> dict:
     """Longest prefix shared with any earlier request, not just the previous one. Query a whole timestamp
     before inserting it: simultaneous arrivals cannot be evidence for each other. Each edge is a block ID
     below a particular prefix, so a match after the first difference does not count."""
-    tree: dict = {}
+    trees: dict = {}
     rows = []
     entries.sort(key=lambda e: e["timestamp"])
     for _, group in groupby(entries, key=lambda e: e["timestamp"]):
         batch = list(group)
         for entry in batch:
-            node, shared = tree, 0
+            node, shared = trees.get(entry["group"], {}), 0
             for block in entry["hash_ids"]:
                 if block not in node:
                     break
@@ -56,7 +68,7 @@ def summarize(entries: list[dict], skipped: int) -> dict:
             rows.append({"line": entry["line"], "blocks": len(entry["hash_ids"]), "shared_blocks": shared,
                          "cached_tokens": entry["cached_tokens"]})
         for entry in batch:
-            node = tree
+            node = trees.setdefault(entry["group"], {})
             for block in entry["hash_ids"]:
                 node = node.setdefault(block, {})
     reads = [r["cached_tokens"] for r in rows if r["cached_tokens"] is not None]
