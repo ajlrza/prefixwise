@@ -27,7 +27,7 @@ import re
 import sys
 from collections import Counter
 
-from .classifier import MissCause
+from .classifier import CACHE_NOT_REPORTED, NO_CACHED_COUNT, SHED_UNDER_LOAD, MissCause
 from .findings import CAUSE_PLAIN, ranked
 from .ledger import SCHEMA_VERSION
 from .next_step import FIX_PLAIN, SCOPE_TEXT, _count
@@ -88,9 +88,9 @@ LEFT_OUT = {
     "failed": "Failed, not covered",
     "dropped": "Left out, the exporter dropped attributes from the span",
     "invalid": "Left out, a count or verdict is incomplete, malformed or contradictory",
-    "no_usage": "No verdict, and no prompt-token and cached-token count (not known, which is not zero)",
-    "zero_usage": "No verdict, and zero prompt tokens reported (nothing to weigh)",
-    "unjudged": "No Prefixwise verdict, token counts only",
+    "no_usage": "Not judged, prompt or cached count missing or unverified (unknown is not zero)",
+    "zero_usage": "Not judged, zero prompt tokens reported (nothing to weigh)",
+    "unjudged": "Not judged, token counts only",
     "undetermined": "Judged, the cause not determined",
 }
 UNCACHED_WHAT = "input tokens not read from the cache, on model calls without a verdict"
@@ -182,7 +182,7 @@ def _documents(text: str):
         yield number, doc
 
 
-def _facts(record: dict, cause, legit, prompt, cached, avoidable) -> None:
+def _facts(record: dict, cause, legit, prompt, cached, avoidable, detail, evidence) -> None:
     """Put a record's verdict and token counts on it. A value of the wrong kind, or counts that contradict each
     other (more cached than prompt tokens, avoidable tokens on a call that is not waste or more of them than
     were uncached), mark the record `invalid`: the review leaves it out and says so, and guesses nothing."""
@@ -209,6 +209,18 @@ def _facts(record: dict, cause, legit, prompt, cached, avoidable) -> None:
         ok = False
     if (cause is not None or legit is not None) and avoidable is None:
         ok = False
+    # The ledger stores a zero even when usage omitted the cached count. A shed row has no
+    # flag to tell a measured zero from this placeholder. Never count either as uncached input.
+    text = evidence if isinstance(evidence, str) else ""
+    shed = detail == "shed_under_load" or text.startswith(SHED_UNDER_LOAD)
+    missing = CACHE_NOT_REPORTED in text or NO_CACHED_COUNT in text
+    if missing or (shed and cached == 0):
+        record["cached_tokens"] = None
+    if shed or detail == "usage_only" or text.startswith("not judged:") or (
+            cause == MissCause.UNKNOWN.value and missing):
+        record["cause"] = None
+        if avoidable or legit is not None:
+            ok = False
     record["invalid"] = not ok
 
 
@@ -243,7 +255,7 @@ def _ledger_record(row: dict, seen: set, gaps: Counter) -> dict:
                      (status or 0) >= 400 or row.get("error") not in (None, "not_recorded"),  # as otel.py reads a row
                      _APIS.get(api) if isinstance(api, str) else None)
     _facts(record, row["cause"], row.get("legit"), row["prompt_tokens"], row["cached_tokens"],
-           row["avoidable_tokens"])
+           row["avoidable_tokens"], row.get("detail"), row.get("evidence"))
     return record
 
 
@@ -319,7 +331,8 @@ def _span_record(span: dict, attrs: dict, gaps: Counter) -> dict:
     record = _record(layer, operation, evidence, code in (2, "STATUS_CODE_ERROR") or "error.type" in attrs)
     _facts(record, attrs.get("prefixwise.cache.cause"), attrs.get("prefixwise.cache.legit"),
            attrs.get("gen_ai.usage.input_tokens"), attrs.get("gen_ai.usage.cache_read.input_tokens"),
-           attrs.get("prefixwise.cache.avoidable_tokens"))
+           attrs.get("prefixwise.cache.avoidable_tokens"), attrs.get("prefixwise.cache.detail"),
+           attrs.get("prefixwise.cache.evidence"))
     if span.get("droppedAttributesCount"):  # what is missing from it may be a count or the verdict
         record["dropped"] = True
         gaps["dropped_attributes"] += 1

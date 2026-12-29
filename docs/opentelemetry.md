@@ -151,12 +151,17 @@ than one root, the review abstains, because a call could be counted twice or not
 `prefixwise.request_id` is optional, but when present must be nonempty and unique across the file. A cause without
 its avoidable-token count is an incomplete verdict, not evidence of zero avoidable tokens.
 
+Usage-only requests and requests shed under load were not judged. Their counts can support observation only.
+A zero stored in place of a missing cached count is excluded, as is a zero on a shed row where the file cannot
+show whether it was measured. The count of uncached input covers only calls with both counts available.
+
 **What it reads.** From a span: its ids, kind, status and dropped-attribute count, `gen_ai.operation.name`,
 `gen_ai.usage.input_tokens`, `gen_ai.usage.cache_read.input_tokens`, Prefixwise's `prefixwise.cache.cause`, `.legit`
 and `.avoidable_tokens`, and whether `gen_ai.provider.name` (or `gen_ai.system`), `prefixwise.provider` and
 `error.type` are there. From a ledger row: `cause`, `legit`, `prompt_tokens`,
 `cached_tokens`, `avoidable_tokens`, `status`, `error`, `request_id`, `edge`, `api`, `org` and `schema_version`.
-The JSON parser reads the whole file, but message text and names are not used or printed.
+It checks `detail` and `evidence` (on spans, `prefixwise.cache.detail` and `.evidence`) for markers of unjudged
+calls and missing counts. The JSON parser reads the whole file, but message text and names are not used or printed.
 
 **What it refuses** (exit 2, one line on stderr; any answer, an abstention included, is exit 0):
 

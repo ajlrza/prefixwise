@@ -9,7 +9,7 @@ import json
 import pytest
 
 from prefixwise import trace_file
-from prefixwise.classifier import MissCause
+from prefixwise.classifier import CACHE_NOT_REPORTED, NO_CACHED_COUNT, MissCause
 from prefixwise.cli import main
 from prefixwise.findings import CAUSE_PLAIN, findings
 from prefixwise.ledger import SCHEMA_VERSION, Ledger, LedgerEntry
@@ -269,6 +269,30 @@ def test_a_wrong_kind_of_value_or_contradicting_counts_leaves_the_request_out(tm
     beside = read(tmp_path, {**row(0), **changes}, waste(1, "tool_reserialize", 900))["review"]
     assert beside["status"] == REVIEW and beside["requests"]["invalid"] == 1  # said, and the rest still stands
     assert [(f["cause"], f["avoidable_tokens"]) for f in beside["findings"]] == [("tool_reserialize", 900)]
+
+
+def test_usage_without_a_judgment_only_counts_measured_cache_reads(tmp_path):
+    prefix = "not judged: no request body was logged"
+    missing = row(1, cause="unknown", detail="usage_only", cached_tokens=0, evidence=f"{prefix}; {NO_CACHED_COUNT}")
+    measured = row(2, cause="unknown", detail="usage_only", cached_tokens=0, evidence=f"{prefix}: 0 of 6000")
+    report = read(tmp_path, missing, measured)
+    r = report["review"]
+    assert r["status"] == OBSERVE and r["requests"]["judged"] == 0
+    assert r["requests"]["no_usage"] == r["requests"]["unjudged"] == 1
+    assert r["findings"][0]["uncached_tokens"] == r["findings"][0]["prompt_tokens"] == 6000
+    assert "Judged, the cause not determined" not in render(report)
+    assert "Not judged" in render(report) and prefix not in render(report)
+
+
+def test_shed_and_unreported_counts_cannot_turn_a_placeholder_zero_into_a_miss(tmp_path):
+    r = read(tmp_path, row(1, cause="unknown", detail="shed_under_load", cached_tokens=0),
+             row(2, cause="unknown", cached_tokens=0, evidence=CACHE_NOT_REPORTED),
+             row(3, cause=None, cached_tokens=0, evidence=NO_CACHED_COUNT))["review"]
+    assert r["status"] == ABSTAIN and r["requests"]["no_usage"] == 3 and not r["requests"]["judged"]
+    shed = chat(1, None, 1000, 700, prefixwise__cache__detail="shed_under_load", **verdict("unknown"))
+    r = read(tmp_path, otlp(shed))["review"]
+    assert r["status"] == OBSERVE and r["requests"]["judged"] == 0
+    assert r["findings"][0]["uncached_tokens"] == 300
 
 
 def test_failed_unrecorded_and_unknown_requests_are_counted_apart_and_never_ranked(tmp_path):
