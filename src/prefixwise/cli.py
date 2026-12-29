@@ -320,6 +320,8 @@ def _report_session(led, session: str, as_json: bool, since: float | None = None
         return 0
     from .classifier import CACHE_NOT_REPORTED
     blind = {t["turn"] for t in turns if (t.get("evidence") or "").startswith(CACHE_NOT_REPORTED)}  # the server gave no count
+    missing = {t["turn"] for t in turns if t.get("detail") == "usage_only" and t["hit_rate"] is None}
+    blind.update(missing)
     prompt = sum(t["prompt_tokens"] or 0 for t in turns)
     cached = sum(t["cached_tokens"] or 0 for t in turns)
     avoidable = sum(t["avoidable_tokens"] or 0 for t in turns)
@@ -328,13 +330,13 @@ def _report_session(led, session: str, as_json: bool, since: float | None = None
     models = sorted({t["model"] for t in turns if t.get("model")})
     agents = sorted({t["agent_id"] for t in turns if t.get("agent_id")})
     print(f"Session {sid}: {len(turns)} requests, {_fmt_int(prompt)} prompt tokens, "
-          f"cache hit rate {'not reported by the server' if blind else _fmt_pct(cached / prompt) if prompt else '-'}, "
+          f"cache hit rate {'unknown' if missing else 'not reported by the server' if blind else _fmt_pct(cached / prompt) if prompt else '-'}, "
           f"{_fmt_int(avoidable)} avoidable" + (f", cost {_fmt_usd(cost)}" if priced else "")
           + (f" ({len(priced)} of {len(turns)} priced)" if priced and len(priced) < len(turns) else "")
           + (f"   ({', '.join(models)})" if len(models) == 1 else ""))
     from .findings import BILL_PARTS, bill_line, floor_advice
     split = [t for t in turns if t.get("cost_cache_read") is not None]
-    if split:
+    if split and not missing:
         b = {k: sum(t[f"cost_{k}"] or 0 for t in split) for k, _ in BILL_PARTS}
         b.update(total=sum(b.values()), requests=len(split), requests_priced=len(priced))
         for line in (bill_line(b), floor_advice(b)):
@@ -447,6 +449,10 @@ def cmd_report(args) -> int:
     args.by = args.by or "cause"
     summary = led.summary(since=since, until=until)
     rows = led.rollup(args.by, since=since, until=until)[: args.limit]
+    # The legacy rollup has no coverage column per group. Do not present partial counts as hit rates.
+    incomplete = found.get("usage_only") and found["summary"]["cache_hit_rate"] is None
+    if incomplete:
+        summary["cache_hit_rate"] = None
     if args.json:
         print(json.dumps({"findings": found, "summary": summary, "by": args.by, "rows": rows}, indent=2))
         return 0
@@ -499,7 +505,7 @@ def cmd_report(args) -> int:
     empty = _EMPTY_GROUP.get(args.by, "(none)")
     print(_table([[r[args.by] if r[args.by] is not None else empty, _fmt_int(r["requests"]),
                    _fmt_int(r["prompt_tokens"]), _fmt_pct(r["cached_tokens"] / r["prompt_tokens"])
-                   if r["prompt_tokens"] else "-", _fmt_int(r["avoidable_tokens"]),
+                   if r["prompt_tokens"] and not incomplete else "-", _fmt_int(r["avoidable_tokens"]),
                    _fmt_int(r["waste_requests"]), _fmt_int(r["tokens_per_successful_task"]),
                    _fmt_usd(r["cost"]) if r["priced_requests"] else "-",
                    _fmt_usd(r["avoidable_cost"]) if r["priced_requests"] else "-"]
@@ -1189,6 +1195,8 @@ def cmd_import(args) -> int:
         for r in rows:
             cost = f"${r['cost_usd']:,.2f}" if r["cost_usd"] is not None else "-"
             hit = f"{r['cache_hit_rate']:.0%}" if r["cache_hit_rate"] is not None else "-"
+            if found.get("usage_only") and found["summary"]["cache_hit_rate"] is None:
+                hit = "-"
             print(f"  {r['agent']:<30} {r['requests']:>6,} requests  {hit:>4} from cache  {cost:>10}")
     with led.reader() as conn:
         unpriced = [m for (m,) in conn.execute(

@@ -944,6 +944,10 @@ class Ledger:
                 r["first_changed"] += f" @ {off:,}–{off + span:,} B" if span else f" @ {off:,} B"
             p = r.get("prompt_tokens") or 0
             r["hit_rate"] = (r.get("cached_tokens") or 0) / p if p else None
+            if r.get("detail") == "usage_only":
+                from .classifier import NO_CACHED_COUNT
+                if NO_CACHED_COUNT in (r.get("evidence") or "") or r["cached_tokens"] > p:
+                    r["cached_tokens"] = r["hit_rate"] = None
         if since is not None:
             rows = [r for r in rows if r.get("recorded_at") is not None and r["recorded_at"] >= since]
         return rows

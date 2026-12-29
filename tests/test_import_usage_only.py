@@ -163,6 +163,15 @@ def test_a_line_without_a_cached_count_says_so_and_claims_no_read(tmp_path, monk
     main(["report", "--ledger", "prefixwise-gateway.db", "--share"])
     out = capsys.readouterr().out
     assert "cache hit rate unknown" in out and "estimate" in out and "100% new input" not in out
+    report = ["report", "--ledger", "prefixwise-gateway.db"]
+    main(report + ["--json"])
+    assert json.loads(capsys.readouterr().out)["summary"]["cache_hit_rate"] is None
+    main(report + ["--session", "latest"])
+    assert "cache hit rate unknown" in capsys.readouterr().out
+    main(report + ["--by", "model"])
+    assert "cache hit rate 0%" not in capsys.readouterr().out
+    main(report + ["--html", "log.html"])
+    assert "cache reads unknown" in (tmp_path / "log.html").read_text()
 
 
 def test_more_cached_tokens_than_prompt_tokens_is_recorded_and_flagged(tmp_path, monkeypatch, capsys):
