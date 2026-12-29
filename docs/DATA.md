@@ -80,6 +80,10 @@ Defined once in `prefixwise.metrics`, groupable by cause, detail, session, agent
 task, api, status, error, divergence, waited_on, team, org, project, edge, day/hour:
 
 - requests, failed requests, error rate
+- `placement_confirmed` and `placement_inferred`: successful `routing_miss` and `evicted` requests
+  whose evidence starts with `confirmed:` or `inferred:`, respectively. Group by `cause` to see each
+  separately. In `report --json` these findings include `evidence_tiers` with `confirmed`, `inferred`
+  and `unmarked` counts. Missing or unrecognized tags count as unmarked, not as confirmation.
 - prompt, cached, uncached, cache-write, completion tokens
 - cache hit rate = cached / prompt
 - avoidable tokens, avoidable share = avoidable / prompt
