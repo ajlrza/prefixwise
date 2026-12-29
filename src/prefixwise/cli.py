@@ -1135,6 +1135,10 @@ def cmd_import(args) -> int:
         stats = _import_gateway(os.path.expanduser(args.path), path, args, since)
         if stats is None:
             return 1
+        if stats.get("source") == "block_trace":
+            from .block_trace import render
+            print(json.dumps(stats, indent=2) if args.json else render(stats))
+            return 0
         led = Ledger(path)
     else:
         root = os.path.expanduser(args.path or home)
@@ -1217,7 +1221,19 @@ def _import_gateway(log_path: str, ledger_path: str, args, since: float | None) 
     """Read a gateway's JSON Lines request log and replay it into the ledger (prefixwise.gateway_import)."""
     from .gateway_import import ended, read_log_counts, replay
 
-    entries, bad, repeated = read_log_counts(log_path)
+    trace: list = []
+    entries, bad, repeated = read_log_counts(log_path, trace=trace)
+    if not entries and trace:
+        from .block_trace import summarize
+        if since is not None or args.append or args.engine or args.prices or args.ledger:
+            print("prefixwise: a block trace is read-only and its timestamps only order requests; "
+                  "omit --since, --append, --engine, --prices and --ledger", file=sys.stderr)
+            return None
+        skipped = bad - len(trace)
+        if skipped:
+            print(f"prefixwise: skipped {skipped} line(s) without a valid timestamp, input_length, "
+                  "output_length, hash_ids or optional cached_tokens count", file=sys.stderr)
+        return summarize(trace, skipped)
     # A repeat is in the window when the request it repeats is.
     dups = sum(1 for i in repeated if since is None or ended(entries[i]) >= since)
     # The window holds the requests that ended at or after --since: a request is recorded when it ends.
@@ -1622,7 +1638,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--append", action="store_true",
                    help="gateway: add to an existing ledger (only for a log whose requests were not imported before)")
     p.add_argument("--since", metavar="WHEN", help="only requests after this: unix seconds, or 24h, 7d")
-    p.add_argument("--json", action="store_true", help="import counts as JSON, no report")
+    p.add_argument("--json", action="store_true", help="import counts as JSON, or for a gateway block trace "
+                   "(timestamp, input_length, output_length, hash_ids), shared prefix lengths per line, no ledger")
     p.add_argument("--ledger", help="SQLite ledger file (default: ./prefixwise-<source>.db, apart from a "
                                     "proxy's ledger so nothing is counted twice)")
     p.set_defaults(func=cmd_import)

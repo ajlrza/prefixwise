@@ -255,7 +255,7 @@ def read_log(path: str | os.PathLike) -> tuple[list[dict], int]:
     return entries, bad
 
 
-def read_log_counts(path: str | os.PathLike) -> tuple[list[dict], int, list[int]]:
+def read_log_counts(path: str | os.PathLike, *, trace: list | None = None) -> tuple[list[dict], int, list[int]]:
     """(entries, lines that could not be used, and for each line that repeats a request already read,
     the index in entries of the request it repeats). Each entry: start, end, provider, body, response, headers, status, line. A directory
     reads every *.jsonl / *.json file in it, in name order. A request logged twice (a shipper that
@@ -263,7 +263,9 @@ def read_log_counts(path: str | os.PathLike) -> tuple[list[dict], int, list[int]
     response id, the start time and the request body are all equal: an id alone is not enough (a
     gateway's response cache answers later requests with the stored id, and some servers number their
     responses from zero each run). Of two such lines, the one whose response reports usage is kept.
-    A response with no id cannot be told from another, so it is always kept."""
+    A response with no id cannot be told from another, so it is always kept.
+    If given, `trace` collects block observations among rejected lines of a single file. They remain
+    skipped for replay, even in a mixed file."""
     p = Path(path)
     files = sorted(f for f in p.iterdir() if f.suffix in (".jsonl", ".json")) if p.is_dir() else [p]
     entries, bad, repeated = [], 0, []
@@ -276,7 +278,7 @@ def read_log_counts(path: str | os.PathLike) -> tuple[list[dict], int, list[int]
                     continue
                 try:
                     raw = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     bad += 1
                     continue
                 try:
@@ -284,6 +286,10 @@ def read_log_counts(path: str | os.PathLike) -> tuple[list[dict], int, list[int]
                 except Exception:  # noqa: BLE001 - a line built to break the reader is a bad line, not a crash
                     entry = None
                 if entry is None:
+                    if trace is not None and f == p:
+                        from .block_trace import trace_entry
+                        if observation := trace_entry(raw, n):
+                            trace.append(observation)
                     bad += 1
                     continue
                 rid = entry["response"].get("id")
