@@ -299,6 +299,37 @@ def test_catch_up_uses_the_engines_clock_offset():
     assert not lagging._settle()  # no newer batch and never drained: not caught up
 
 
+@pytest.mark.parametrize("seen", ["batch", "empty socket"])
+@pytest.mark.parametrize("delta, caught_up", [(-0.001, False), (0.0, False), (0.001, True)])
+def test_catch_up_needs_the_stream_seen_after_the_request_not_at_the_same_clock_reading(seen, delta, caught_up,
+                                                                                         monkeypatch):
+    # time.time() can return one value twice, the second for the response. What the subscriber saw at that
+    # reading may then have come first: a removal published in between is still unread.
+    asked = 1_700_000_000.0  # when the response came
+    ev = EngineEvents(settle_seconds=0)
+    ev._thread = object()  # pretend the subscriber runs
+    if seen == "batch":
+        with monkeypatch.context() as m:
+            m.setattr(time, "time", lambda: asked + delta)  # when the batch is read, by our clock
+            ev.handle([asked + delta - 3600.0, []])  # the engine's clock runs an hour behind ours
+    else:
+        ev._drained_at = asked + delta
+    assert ev._settle(asked, end=asked) is caught_up
+
+
+def test_no_negative_claim_from_a_stream_seen_at_the_same_clock_reading_as_the_response(monkeypatch):
+    ev = EngineEvents(settle_seconds=0)
+    turn(ev, "s", 0, stored([1, 2], "s"))
+    turn(ev, "t", 0, stored([7, 8], "t"))
+    ev._thread = object()  # pretend the subscriber runs
+    answered = time.time() + 60
+    monkeypatch.setattr(time, "time", lambda: answered)  # the clock does not step during the two turns
+    ev._drained_at = answered  # the socket was last found empty at this reading: before or after, unknown
+    assert turn(ev, "s", 0) == (None, None)  # block 1 looks resident, but its removal may be unread
+    ev._drained_at = answered + 0.001  # found empty after the response
+    assert turn(ev, "t", 0) == (0, 2)
+
+
 # vLLM <= 0.23.0 (before vllm-project/vllm#42892): the same batch, but each event an array
 # tagged at index 0 rather than a map. Field order mirrored from v0.23.0's kv_events.py.
 class OldKVCacheEvent(msgspec.Struct, array_like=True, omit_defaults=True, gc=False, tag=True):
