@@ -132,7 +132,20 @@ Nineteen causes, each marked as waste or as a legitimate miss. The ones people m
 | `ttl_expired` | The gap since the last turn outlived the cache | A longer TTL, if the reads pay for it |
 | `evicted` | A self-hosted engine dropped the session's blocks | More KV memory, or an offload tier |
 
-Beyond the report: `prefixwise explain --diff a.json b.json` shows what changed between two requests, `prefixwise fixes` ranks fixes by the tokens they would save, and every non-streaming response carries an `X-Prefixwise-Cause` header (for a stream, look the request up by its id). All causes and details: [guide](docs/GUIDE.md#what-it-tells-you).
+Beyond the report: `prefixwise explain --diff a.json b.json` shows what changed between two requests, `prefixwise fixes` ranks fixes by the tokens they would save, `prefixwise inspect traces.jsonl` reads an OpenTelemetry trace file (OTLP JSON) or a ledger export offline ([what it says](docs/opentelemetry.md#reading-a-trace-file-prefixwise-inspect)), and every non-streaming response carries an `X-Prefixwise-Cause` header (for a stream, look the request up by its id). All causes and details: [guide](docs/GUIDE.md#what-it-tells-you).
+
+With an existing private directory `exports`, [save a named snapshot](docs/opentelemetry.md#named-exports):
+
+```sh
+export PREFIXWISE_REGISTRY="$PWD/exports"
+prefixwise export --ledger prefixwise.db --register checkout
+```
+
+`prefixwise observe --app checkout` shows operations, measured latency and cache usage. With a linked OTLP export it also shows where sibling spans overlap. `prefixwise diagnose --app checkout` adds [what to test](docs/opentelemetry.md#execution-and-latency): for example, whether independent embedding calls could be batched. It reviews cache misses separately, so a trace without cache verdicts can still tell you how calls were timed. Both show [recorded grades, process CPU, retry flags and price coverage](docs/opentelemetry.md#recorded-observations) when available. Neither command runs the app.
+
+If you record [generation times](docs/generation.md), compare time to first token with decode on the same calls. [Matching full inputs](docs/repeated.md) can flag requests worth checking for reuse. For separate device context, pass [a saved GPU CSV](docs/accelerator.md) with `--gpu-csv gpu.csv`; it is never attributed to requests.
+
+The [optional `prefixwise optimize` command](docs/GUIDE.md#optional-optimizer-command-unreleased) (unreleased) requires a separately installed, explicitly selected provider. It does not change `prefixwise run --optimize`.
 
 ## Fix
 

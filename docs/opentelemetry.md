@@ -87,3 +87,243 @@ The span covers the call: from when the proxy received the request (or, in proce
 SDK call started) to when its response was recorded; a resend without a field an upstream
 rejected stays within the one span. Exporting can never fail a request: an error is reported
 once on stderr and ignored.
+
+## Reading a trace file: `prefixwise inspect`
+
+`prefixwise inspect PATH` reads one trace file you already have and says what is in it. It needs no proxy,
+no key and no network, writes nothing, and prints only counts and its own words: never an id, a name, a model
+or an attribute value from the file.
+
+```bash
+prefixwise inspect examples/trace.otlp.jsonl   # OTLP JSON: one {"resourceSpans": [...]} object, or one per line
+prefixwise inspect rows.jsonl                  # a ledger as JSON Lines: prefixwise export, or a --sink file
+prefixwise inspect rows.jsonl --json           # the same answer as data
+```
+
+```text
+OpenTelemetry traces: 5 spans in 1 trace, 4 linked to a parent in this file
+
+Calls (layer / operation, records, how it is known)
+  app / execute_tool        1  inferred
+  app / invoke_agent        1  inferred
+  provider / chat           3  inferred
+Links (a span to its direct children, by span id)
+  app / invoke_agent -> app / execute_tool        1
+  app / invoke_agent -> provider / chat           3
+Layers not seen: sdk, gateway, engine, retrieval. Not seen in this file is not the same as absent.
+
+Cache review: REVIEW
+  1. the same tools were sent in a different order or format (1 request, 3,000 tokens marked avoidable)
+     To test: Send the same tools in the same order, written the same way, on every request.
+  Listed by the tokens the verdicts in this file mark avoidable. The order says what to test first, not what a fix would save.
+  This covers prompt caching. It says nothing about waiting time or whether the tasks came out right.
+```
+
+**The calls and how they connect.** Records are grouped by layer (`app`, `sdk`, `gateway`, `provider`, `engine`,
+`retrieval`, or `unknown`) and operation, and each group says how it is known:
+
+| How it is known | What stands behind it |
+|---|---|
+| `observed` | Prefixwise wrote the record. A ledger row's `edge` names where it was recorded: `prefixwise-wrap` is `sdk`, `prefixwise-proxy` and `import-gateway` are `gateway`. LiteLLM runs as an SDK or as a gateway and an ASGI app can be any server, so `litellm` and `prefixwise-asgi` name no layer. A `prefixwise.cache` span (`PREFIXWISE_OTEL=cause`) is one call's verdict and names no layer either. |
+| `inferred` | Read from a span's standard attributes: `gen_ai.operation.name` of `chat`, `generate_content`, `text_completion` or `embeddings` is a call to a model API (`provider`), `invoke_agent` and `execute_tool` are `app`, `retrieval` is `retrieval`; a span of kind SERVER is a `request` to some server. It is the caller's span: it does not show which backend served the call. A ledger row is counted a second time this way, as the API its `api` column names. |
+| `unknown` | Nothing read here says what the record is. A provider name alone says which API was called. It is never read as an SDK, a gateway or an engine. |
+
+A link is a span's direct parent, found by trace id and span id, in any order and across batches. Nothing is
+joined by time, name, model or session. A ledger row has no parent link, so a ledger shows calls and not how they
+connect. A layer that is "not seen" is one this file does not show; today no file shows `engine`. Under "Gaps" it
+lists what the file cannot show: parents that are not in the file, repeated ids, loops, a trace with more than one
+root, rows without a request id, spans whose exporter dropped attributes.
+
+**The cache review** is one of three, by what the file supports:
+
+| Status | When | What it says |
+|---|---|---|
+| `review` | The file holds Prefixwise verdicts that mark tokens avoidable: ledger rows, or spans Prefixwise exported in either mode | Each such cause with its requests and tokens, most tokens first, in the report's words for the cause and the fix. The order says what to test first. It is not a saving, and no dollars are shown. |
+| `observe` | Token counts without a verdict (another instrumentation's GenAI spans), or every request judged and nothing avoidable | Without verdicts: how many input tokens were not read from the cache. No cause and no fix is named, since first writes and new content are uncached too. |
+| `abstain` | Neither | Why: no model call with a verdict or counts, every request the first of its conversation, requests that could not be weighed, or ids that cannot be trusted |
+
+Only the innermost model-call spans are counted. An outer span can repeat the same tokens (an instrumented client
+calling through the Prefixwise proxy), so this can omit distinct nested calls. Requests left
+out are counted by why: failed, attributes dropped, a count or verdict of the wrong kind or counts that contradict
+each other, no token counts, zero prompt tokens, no verdict, cause not determined. A count that is missing is not
+read as zero. If a request id or span identity is missing or repeated, parent links loop or a trace has more
+than one root, the review abstains, because a call could be counted twice or not at all. On spans,
+`prefixwise.request_id` is optional, but when present must be nonempty and unique across the file. A cause without
+its avoidable-token count is an incomplete verdict, not evidence of zero avoidable tokens.
+
+Usage-only requests and requests shed under load were not judged. Their counts can support observation only.
+A zero stored in place of a missing cached count is excluded, as is a zero on a shed row where the file cannot
+show whether it was measured. The count of uncached input covers only calls with both counts available.
+
+**What it reads.** From a span: its ids, kind, status and dropped-attribute count, `gen_ai.operation.name`,
+`gen_ai.usage.input_tokens`, `gen_ai.usage.cache_read.input_tokens`, Prefixwise's `prefixwise.cache.cause`, `.legit`
+and `.avoidable_tokens`, and whether `gen_ai.provider.name` (or `gen_ai.system`), `prefixwise.provider` and
+`error.type` are there. From a ledger row: `cause`, `legit`, `prompt_tokens`,
+`cached_tokens`, `avoidable_tokens`, `status`, `error`, `request_id`, `edge`, `api`, `org` and `schema_version`.
+It checks `detail` and `evidence` (on spans, `prefixwise.cache.detail` and `.evidence`) for markers of unjudged
+calls and missing counts. The JSON parser reads the whole file, but message text and names are not used or printed.
+
+**What it refuses** (exit 2, one line on stderr; any answer, an abstention included, is exit 0):
+
+- a file that is not UTF-8 JSON, has a repeated key in an object or a number that is not finite, mixes ledger rows
+  with OTLP documents, or holds something that is neither (a CSV export, OTLP protobuf, a ledger's SQLite file:
+  read that one with `prefixwise report --ledger`);
+- trace and span ids that are not hex, as OTLP JSON writes them, or all zeros; a span that repeats an attribute key;
+- a ledger row written by a newer Prefixwise (a higher `schema_version`);
+- inconsistent organization labels (`org`, `prefixwise.org`, `tenant.id`, `org.id`, `organization.id`). Supply a
+  single trusted export: every row or span must carry the same labels, including which are missing. Spans inherit
+  labels from their resource. A file without labels is treated as one scope; the command cannot verify its origin;
+- more than 8 MiB or 20,000 rows or spans, since the file is read whole. `--max-bytes` and `--max-records` raise
+  either limit.
+
+`--json` gives `{"source": "ledger" | "otlp", "graph": {...}, "review": {...}}`. `graph` has `records`, `traces`,
+`linked`, `nodes` (`layer`, `operation`, `evidence`, `count`), `edges` (`from` and `to` are positions in `nodes`,
+with a `count`), `layers_seen`, `layers_not_seen` and `gaps`. `review` has `status`, `requests` (how many were
+read, how many had a verdict, and how many were left out, by why), `findings` and `notes`. Each finding carries
+`support` (`review` or `observe`), so a consumer can tell a cause Prefixwise named from a bare count. From Python:
+`prefixwise.trace_file.inspect_file(path)` returns the same dict and raises `TraceFileError` for a file it refuses.
+
+## Named exports
+
+To review the same workload more than once, give its export a name. An app here is **one saved file**,
+not an installed program. The five commands from `discover` through `diagnose` only read local data. They never import the app, replay
+requests, call a model or change the export. For a one-off file use [inspect](#reading-a-trace-file-prefixwise-inspect).
+
+Try it with a synthetic ledger in a fresh directory:
+
+```sh
+prefixwise demo --pause 0 --keep demo
+export PREFIXWISE_REGISTRY="$PWD/exports"
+mkdir -m 700 "$PREFIXWISE_REGISTRY"
+prefixwise export --ledger demo/before.db --register checkout
+
+prefixwise discover                          # registered names, sorted; no trace contents read
+prefixwise describe --app checkout           # source, visible layers and operations, verdict coverage
+prefixwise doctor --app checkout             # is there evidence to review? what is missing?
+prefixwise observe --app checkout            # measured baseline, no recommendations
+prefixwise diagnose --app checkout           # what to test and why; add --verbose for the graph
+prefixwise observe --app checkout --json
+```
+
+`export --register` reads the **explicit** `--ledger` file read-only. Use a trusted, current Prefixwise
+ledger. It saves the same sensitive metadata (including IDs) as an ordinary JSONL export, not a live
+connection. Protect the snapshot and reports. Select a single organization with `--where org=shop` or
+narrow the window with `--since 24h`. Empty, mixed-organization or oversized exports are refused.
+The registry must already exist. Each snapshot needs a **new** name: registration creates a private
+app directory (0700) and `trace.jsonl` (0600), never replacing a file or directory. It needs a local
+filesystem supporting hard links for publication. Don't combine it with CSV, `--baseline` or `-o`.
+
+`--registry DIR` overrides `PREFIXWISE_REGISTRY`. There is no default search. Choose a dedicated local
+directory you control, with at most 256 entries. Each `<app>` is a directory named `[a-z][a-z0-9-]{0,62}`
+containing only `trace.jsonl`: a finished ledger export (not `export --baseline`) or OTLP JSON as above,
+at most 8 MiB and 20,000 rows or spans. Use regular files, not links. `discover` skips names or layouts
+that don't match; `doctor` reads and validates the named file. Requires directory-relative, no-follow opens
+(as on Linux and macOS). Don't put secrets in app names: they are printed. Protect exports as you would
+the ledger or traces; the reports don't print request ids, models or free text from them.
+
+- `observe` and `diagnose` both show [operations, execution and latency](#execution-and-latency).
+  `observe` makes no recommendations. Its **token totals** include only calls with both positive input
+  tokens and a known cached count, including a measured zero. With none, totals are unknown (`null`),
+  not zero.
+  `requests.read` counts model calls considered, `requests.judged` those with verdicts; neither is
+  necessarily `usage.measured`. The same exclusions, identity checks and innermost-span rule as `inspect`
+  apply. The graph still counts records, including outer spans.
+- `diagnose` separately uses the `inspect` cache review. **Review** ranks recorded avoidable causes by tokens, not savings.
+  **Observe** can mean counts without a verdict: uncached input includes new content. **Abstain** means
+  the evidence cannot support a conclusion. For the underlying ledger, `prefixwise report --ledger demo/before.db`
+  shows the decision and cost, `prefixwise fixes --ledger demo/before.db` ranks possible changes, and
+  `prefixwise explain --diff a.json b.json` compares two request bodies you supply separately.
+- All five accept `--verbose` for detail or `--json` for data, not both. Exit 0 includes an empty discovery
+  and an abstention. Invalid arguments, bad registrations and unreadable or malformed files exit 2 with a
+  diagnostic on stderr, not partial JSON.
+
+In Python, `prefixwise.registry.discover(directory)` returns the list in `discover --json`'s `apps`.
+`prefixwise.registry.app_report(directory, "checkout", view="observe")` returns the same dict as the CLI
+(`describe`, `doctor`, `observe` or `diagnose`). Each includes `app`, `source` and `graph`. `observe` adds
+`requests` and `usage` (`measured`, `prompt_tokens`, `cached_tokens`, `uncached_tokens`); `diagnose` adds
+`review` as in `inspect` and a separate list of execution `findings` (`what`, `next`). Both include
+`workload`, `execution`, `latency` and [observations](#recorded-observations). Catch `prefixwise.trace_file.TraceFileError` for bad inputs.
+
+For an in-memory export, `loaded = prefixwise.trace_file.load_bytes(raw)` takes `bytes` with the same
+8 MiB and 20,000-record limits. Like `load(path)`, it returns `source`, `records` in file order, a `traces`
+count and `gaps`. A record's `parent` is a zero-based index into `records`, or `None` for a root or an
+unjoined record. Check `gaps` before interpreting links. There are no raw ids, free text or timestamps.
+Pass `loaded` to `prefixwise.trace_file.graph` and `prefixwise.trace_file.review` for the `inspect` views.
+
+For a separate [GPU snapshot](accelerator.md), pass `--gpu-csv gpu.csv` or `gpu_csv="gpu.csv"`
+with `observe` or `diagnose`. Only then does the report include a top-level `accelerator` object.
+Keep this file outside the registry. Samples are not joined to the trace and cannot confirm an
+eviction. Routing and eviction findings repeat verdict labels, which may be inferred; check the
+original ledger report or engine events for confirmation.
+
+### Recorded observations
+
+`observe` and `diagnose` include an `observations` object. A missing entry means no usable evidence,
+not zero. Ambiguous identities, broken parent links or cycles suppress the whole object’s contents.
+None changes the cache review. `diagnose` can suggest a check based on paired timings or matching inputs.
+
+- [`generation`](generation.md): how long until the first chunk or token, and how long to decode?
+  First bytes, chunks and tokens are not interchangeable. Only compare phases on calls reporting both.
+- [`repeated`](repeated.md): how many marked calls have the same full input and scope? This requires
+  explicit tags from the caller. It does not count shared prefixes or establish that reuse is safe.
+
+- `embedding_grades`: `true` counts explicit `prefixwise.correct` boolean grades marked true;
+  `graded` includes false as well. `records` counts all embedding spans, even repeated observations.
+  Grades on failed spans or spans with dropped attributes are excluded. These are reported grades,
+  not independent checks, unique requests or task outcomes.
+- `process_cpu_ns`: set this custom [OTLP attribute](https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/common/v1/common.proto)
+  on a root `SERVER` span only. Supply the **difference** in process CPU time across the span, all
+  threads included (`intValue`, 0 through 2⁶³−1 nanoseconds), not a cumulative clock reading. `samples`
+  counts valid measurements on nonfailed roots without dropped attributes, `server_roots` all server
+  roots. `p50`, `p95` and `p99` use the nearest ranks below. Windows may overlap or include unrelated
+  work, so times are not added. CPU time can exceed elapsed time and says nothing about utilization or GPU time.
+- `retry_replay`: `flagged` counts each [verdict](ALGORITHM.md) naming this cause once, whether primary
+  or secondary, out of `judged` cache-review calls. This is not a count of attempts or repeated inputs.
+- `pricing`: `priced` counts nonnegative ledger `cost` or OTLP `prefixwise.cost_usd` (`doubleValue`),
+  including zero, out of `eligible` cache-review calls. Both pricing and retry counts use the same
+  exclusions and innermost calls as `inspect`. No prices are inferred; for amounts see `prefixwise report`.
+
+### Execution and latency
+
+An embedding trace can say something useful even when **Cache review: ABSTAIN**. Suppose three parents
+have two `embeddings` children each. All six spans have durations, and the second child starts at or after the
+first finishes in each pair. `diagnose` reports three groups without overlap and
+suggests testing batching **if** the inputs are independent. Compare correctness and end-to-end latency
+on the same work. The file does not show whether a later call needed an earlier result, whether clocks
+were aligned across systems, or whether all spans were exported. Overlap describes the recorded timeline,
+not server concurrency, hardware utilization, wasted time or a speedup.
+
+- **Workload.** `workload.operations` counts each record once by operation (ledger API or `unknown` for
+  ledger rows). `model_calls` counts ledger rows or model operation spans, including `embeddings`. Nested
+  spans may describe one request. The cache review still uses the narrower [rules above](#reading-a-trace-file-prefixwise-inspect):
+  no embedding spans, no double counting outer model spans.
+- **Latency.** Each entry in `latency.operations` counts `samples`, `missing`, `invalid` and `failed`
+  separately. Failed records are excluded first. [OTLP span](https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/trace/v1/trace.proto)
+  duration is `endTimeUnixNano - startTimeUnixNano`
+  using positive integer timestamps (or canonical decimal strings). Equal timestamps measure zero;
+  a reversed or incomplete pair is invalid. Ledger `latency_ms` is upstream time, rounded to nanoseconds;
+  zero can mean unmeasured. Percentiles (`p50`, `p95`, `p99`) use the nearest rank, one duration per
+  timed record, not per user or session. No samples means `null`. JSON uses ns; text shows ms.
+- **Execution.** `widths` counts parents by number of linked direct children. Two or more form one
+  sibling group. Comparisons require positive, contained intervals, no failed members or dropped
+  attributes (parent included), and no missing or ambiguous links in the file. Otherwise the group
+  is unknown. Touching intervals do not overlap. `serial_groups` have no overlap, `overlap_groups`
+  form one connected set of overlapping intervals, and `mixed_groups` have both overlapping and
+  separate intervals. `peak_siblings` is the largest number of intervals active together; `union_ns`
+  reports percentiles of time covered by at least one child per comparable group. `by_operation` splits
+  these measurements by child operation, with unlike siblings under `mixed`.
+
+`prefixwise.execution.analyze(loaded)` returns the three sections and `findings` without reading a file.
+The loader returns `duration_ns` and `timing_invalid` per record, and `siblings_start_ns` relative to a
+containing direct parent. Two optional OTLP attributes are specific to Prefixwise, not standard GenAI
+attributes. `prefixwise.correct` (boolean) is a reported outcome on a nonfailed embedding span, not
+independent verification. `prefixwise.reply_ns` (integer) means time from a common ready point at parent
+start until this child's reply. It must be at or after the child's end and within the parent.
+
+`execution.reply_exposure` is `null` without eligible groups. It uses only comparable serial groups of
+the same known operation with every reply recorded by the next child's start. `overlap_ns` weights each
+child duration by the number of replies still outstanding, including its own; `reply_ns` sums the reply
+offsets. Both are in request-nanoseconds, **not** elapsed time. `groups` and `requests` give the coverage.
+The percentage shown for each operation is `overlap_ns / reply_ns` for those groups only. For example,
+if two children run from 0–2 and 4–8 ms and reply at 2 and 8 ms, their spans overlap 2 × 2 + 4 = 8
+of 2 + 8 = 10 request-ms of waiting (80%). That does not mean 80% could be saved.

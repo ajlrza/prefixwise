@@ -149,6 +149,9 @@ flowchart LR
   write path.
 - **`prefixwise explain`** (`explain.py`) runs the fingerprinting and classifier on saved
   request bodies, with no proxy and no API key.
+- **`prefixwise inspect`** (`trace_file.py`) reads one file back, offline and read-only: a ledger as JSON
+  Lines (`prefixwise export`, the JSONL sink) or OTLP JSON traces. It joins spans by their parent ids, and
+  reviews cache misses only from the verdicts already in the file: it classifies nothing itself.
 
 ## A request through the proxy
 

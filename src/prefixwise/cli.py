@@ -5,6 +5,7 @@
     prefixwise task       record a task outcome (success / failure)
     prefixwise request    show one request's verdict by request id
     prefixwise explain    offline: why does the cache miss between requests?
+    prefixwise inspect    offline: what a trace file holds, and what it supports saying
     prefixwise fixes      which fixes would save the most, from your own ledger
     prefixwise prices     the dated price table used for dollar costs
     prefixwise keys       scoped keys for serve and collect: new, list, revoke
@@ -1036,13 +1037,58 @@ def _emit_check(rep, args) -> int:
     return rep.exit_code
 
 
+def _export_rows(conn, where, params):
+    cur = conn.execute(f"SELECT * FROM entries{where} ORDER BY id", params)
+    return [d[0] for d in cur.description], cur
+
+
+def _json_line(names, row):
+    return json.dumps(dict(zip(names, row))) + "\n"
+
+
+def _register_export(args, where, params):
+    import sqlite3
+
+    from . import ledger, registry
+
+    try:
+        root = _registry_root(args)
+        if not registry._regular(os.lstat(args.ledger)):
+            raise registry.TraceFileError("--ledger must name a regular ledger file without links")
+        with ledger.read_only(args.ledger) as conn:
+            names, rows = _export_rows(conn, where, params)
+            # Never forward arbitrary columns (e.g. a prompt) from a different SQLite schema.
+            if set(names) != {"id", "recorded_at", *ledger._COLUMNS}:
+                raise registry.TraceFileError("registration requires a current Prefixwise ledger")
+            selected = f"SELECT session_id FROM entries{where}"
+            if conn.execute(f"SELECT 1 FROM ({selected}) WHERE {ledger._SCRUB_WHERE} LIMIT 1", params).fetchone():
+                raise registry.TraceFileError("ledger needs a session id migration before registration")
+            registry._register(root, args.register, (_json_line(names, row).encode() for row in rows))
+    except registry.TraceFileError as exc:
+        print(f"prefixwise: {exc}", file=sys.stderr)
+        return 2
+    except (sqlite3.Error, OSError, TypeError, ValueError, OverflowError):
+        print("prefixwise: cannot register export; check the ledger and registry", file=sys.stderr)
+        return 2
+    print(f"registered {args.register}; protect this snapshot as sensitive ledger metadata", file=sys.stderr)
+    return 0
+
+
 def cmd_export(args) -> int:
     """Raw ledger rows (facts, never prompt text) as JSONL or CSV, oldest first."""
     import csv
 
     from . import api, metrics
 
-    led = _open_existing_ledger(args)
+    if args.register is not None:
+        if not args.ledger or args.baseline or args.format != "jsonl" or args.output is not None:
+            print("prefixwise: --register requires explicit --ledger and JSONL without --baseline or -o", file=sys.stderr)
+            return 2
+    else:
+        if args.registry is not None:
+            print("prefixwise: export --registry requires --register", file=sys.stderr)
+            return 2
+        led = _open_existing_ledger(args)
     if args.baseline:
         from .check import BASELINE_FILE, baseline_from_ledger
         if args.where or args.format != "jsonl":
@@ -1073,9 +1119,12 @@ def cmd_export(args) -> int:
             raise ValueError(f"--where takes FIELD=VALUE (for example --where cause=ttl_expired), not {bad[0]!r}")
         filters = dict(f.split("=", 1) for f in args.where)
         where, params = metrics._where(filters, since, None)
-    except (ValueError, api.ApiError) as exc:
-        print(f"prefixwise: {exc}", file=sys.stderr)
+    except (ValueError, api.ApiError, OverflowError) as exc:
+        message = "invalid --since or --where filter" if args.register is not None else exc
+        print(f"prefixwise: {message}", file=sys.stderr)
         return 2
+    if args.register is not None:
+        return _register_export(args, where, params)
     if args.output:  # owner-only, like the ledger itself
         try:
             out = os.fdopen(os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", newline="")
@@ -1085,8 +1134,7 @@ def cmd_export(args) -> int:
     else:
         out = sys.stdout
     with led.reader() as conn:
-        cur = conn.execute(f"SELECT * FROM entries{where} ORDER BY id", params)
-        names = [d[0] for d in cur.description]
+        names, cur = _export_rows(conn, where, params)
         writer = csv.writer(out) if args.format == "csv" else None
         if writer:
             writer.writerow(names)
@@ -1096,7 +1144,7 @@ def cmd_export(args) -> int:
             if writer:
                 writer.writerow(row)
             else:
-                out.write(json.dumps(dict(zip(names, row))) + "\n")
+                out.write(_json_line(names, row))
     if args.output:
         out.close()
         print(f"wrote {n} rows to {args.output}", file=sys.stderr)
@@ -1327,6 +1375,49 @@ def cmd_explain(args) -> int:
     return fail
 
 
+def cmd_inspect(args) -> int:
+    """Read one trace file (a ledger export or OTLP JSON), read-only: its calls, how they connect, and what it
+    supports saying about cache misses. An abstention is an answer (exit 0); a file it cannot read is exit 2."""
+    from .trace_file import MAX_BYTES, MAX_RECORDS, TraceFileError, inspect_file, render
+
+    for flag, value in (("--max-bytes", args.max_bytes), ("--max-records", args.max_records)):
+        if value is not None and value < 1:
+            print(f"prefixwise: {flag} takes a number above zero", file=sys.stderr)
+            return 2
+    try:
+        report = inspect_file(args.path, args.max_bytes or MAX_BYTES, args.max_records or MAX_RECORDS)
+    except TraceFileError as exc:
+        print(f"prefixwise: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2) if args.json else render(report))
+    return 0
+
+
+def _registry_root(args):
+    from . import registry
+
+    root = args.registry if args.registry is not None else os.environ.get("PREFIXWISE_REGISTRY")
+    if not root:
+        raise registry.TraceFileError("provide --registry DIR or set PREFIXWISE_REGISTRY")
+    return root
+
+
+def cmd_registered(args) -> int:
+    from . import registry
+
+    try:
+        root = _registry_root(args)
+        if args.command == "discover":
+            report = {"apps": registry.discover(root)}
+        else:
+            report = registry.app_report(root, args.app, args.command, gpu_csv=getattr(args, "gpu_csv", None))
+    except registry.TraceFileError as exc:
+        print(f"prefixwise: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2) if args.json else registry.render(args.command, report, args.verbose))
+    return 0
+
+
 # -- parser -----------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1339,6 +1430,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("demo", add_help=False,
                    help="start here: break the cache three ways and fix it, on a built-in mock (no key, no "
                         "network; about five seconds)")
+
+    sub.add_parser("optimize", add_help=False,
+                   help="use a separately installed optimizer (requires PREFIXWISE_OPTIMIZE_PROVIDER)")
 
     def ledger_opt(p):
         p.add_argument("--ledger", help=f"SQLite ledger file (default: $PREFIXWISE_LEDGER_PATH or ./{DEFAULT_LEDGER})")
@@ -1604,9 +1698,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--format", choices=["jsonl", "csv"], default="jsonl", help="default: jsonl")
     p.add_argument("--since", metavar="WHEN", help="unix seconds, or a duration back from now: 24h, 7d")
     p.add_argument("--where", action="append", default=[], metavar="FIELD=VALUE",
-                   help="filter (repeatable): cause, session, agent, model, provider, task, api, error")
+                   help="filter (repeatable): org, cause, session, agent, model, provider, task, api, error")
     p.add_argument("-o", "--output", metavar="FILE", help="default: stdout")
     ledger_opt(p)
+    p.add_argument("--register", metavar="SLUG", help="register a new private JSONL snapshot for observe and "
+                   "diagnose (explicit --ledger required; no --baseline, CSV or -o)")
+    p.add_argument("--registry", metavar="DIR",
+                   help="existing trusted directory for --register (default: PREFIXWISE_REGISTRY)")
     p.set_defaults(func=cmd_export)
 
     p = sub.add_parser("import", help="read agent session logs (no proxy needed) and report on them")
@@ -1657,13 +1755,49 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fail-on-waste", action="store_true",
                    help="exit 2 if any turn is classified as waste (for CI gates on prompt changes)")
     p.set_defaults(func=cmd_explain)
+
+    p = sub.add_parser("inspect", help="offline: what a trace file holds, and what it supports saying about "
+                                       "cache misses",
+                       description="Read one trace file offline: the calls in it, how they connect by parent "
+                                   "links, and whether it supports a cache-miss review, observation only, or "
+                                   "neither. The file is a Prefixwise ledger as JSON Lines (prefixwise export, or "
+                                   "a --sink file) or OpenTelemetry traces as OTLP JSON. Nothing is written or "
+                                   "sent, and no id, name or text from the file is printed.")
+    p.add_argument("path", metavar="PATH", help="a ledger export (JSON Lines), or OTLP JSON: one "
+                                                '{"resourceSpans": [...]} object, or one per line')
+    p.add_argument("--json", action="store_true", help="the answer as JSON on stdout")
+    p.add_argument("--max-bytes", type=int, metavar="N",
+                   help="refuse a larger file (default 8388608, 8 MiB: the file is read whole)")
+    p.add_argument("--max-records", type=int, metavar="N", help="refuse a file with more rows or spans (default 20000)")
+    p.set_defaults(func=cmd_inspect)
+
+    for name, help_text in (
+        ("discover", "list named exports in a local registry"),
+        ("describe", "show the source, layers and operations in a named export"),
+        ("doctor", "check a named export for gaps in cache evidence"),
+        ("observe", "measure operations, sibling overlap, latency and cache usage in a named export"),
+        ("diagnose", "show execution patterns, latency, cache causes and what to test in a named export"),
+    ):
+        p = sub.add_parser(name, help=help_text, description=help_text.capitalize() + ".", allow_abbrev=False,
+                           epilog="Offline only. Reads <registry>/<app>/trace.jsonl, never runs an app.")
+        p.add_argument("--registry", metavar="DIR", help="directory of named exports (default: PREFIXWISE_REGISTRY)")
+        if name != "discover":
+            p.add_argument("--app", required=True, help="registered name from prefixwise discover")
+        if name in ("observe", "diagnose"):
+            p.add_argument("--gpu-csv", metavar="PATH", help="also summarize a separate nvidia-smi CSV "
+                           "(timestamp,index,utilization.gpu,memory.used,memory.total); not per request")
+        output = p.add_mutually_exclusive_group()
+        output.add_argument("--json", action="store_true", help="the answer as JSON on stdout")
+        output.add_argument("--verbose", action="store_true", help="show additional detail")
+        p.set_defaults(func=cmd_registered)
     _order_commands(sub)
     return ap
 
 
 # The order `prefixwise --help` lists the commands in: what a new user reaches for first, the
 # collector (for a fleet) last. A command missing from here keeps its place after these.
-COMMAND_ORDER = ("demo", "run", "import", "serve", "report", "fixes", "check", "explain", "prices", "request",
+COMMAND_ORDER = ("demo", "run", "import", "serve", "report", "fixes", "check", "explain", "inspect",
+                 "discover", "describe", "doctor", "observe", "diagnose", "optimize", "prices", "request",
                  "export", "task", "prune", "collect", "keys")
 
 
@@ -1693,17 +1827,52 @@ GETTING_STARTED = """Prefixwise names why each LLM request missed the prompt cac
 All commands: prefixwise --help"""
 
 
+def _optimize(argv: list[str]) -> int:
+    import re
+    from importlib.metadata import entry_points
+
+    def error(message: str) -> int:
+        print(f"prefixwise optimize: {message}", file=sys.stderr)
+        return 2
+
+    def normalized(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    provider = os.environ.get("PREFIXWISE_OPTIMIZE_PROVIDER")
+    if not provider:
+        return error("set PREFIXWISE_OPTIMIZE_PROVIDER to the distribution name of a trusted installed optimizer")
+    try:
+        found = list(entry_points(group="prefixwise.commands.v1", name="optimize"))
+        if not found:
+            return error("install a provider of prefixwise.commands.v1:optimize in this Python environment")
+        if len(found) != 1:
+            return error("multiple optimizers found; use an environment with only the trusted provider")
+        if normalized(found[0].dist.name) != normalized(provider):
+            return error("installed optimizer does not match PREFIXWISE_OPTIMIZE_PROVIDER; check the distribution name")
+        command = found[0].load()
+    except (Exception, SystemExit):  # A broken package can fail during discovery or import.
+        return error("cannot load the optimizer; check its installation and dependencies")
+    if not callable(command):
+        return error("the optimizer entry point must be callable; check the provider version")
+    try:
+        status = command(argv)
+    except Exception:  # Don't echo provider exceptions that may contain input data.
+        return error("optimizer failed; check the provider's configuration and arguments")
+    if not isinstance(status, int) or isinstance(status, bool) or not 0 <= status <= 255:
+        return error("the optimizer must return an integer exit status from 0 to 255")
+    return status
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["help"]:  # `prefixwise help` and `prefixwise help <command>`
+        argv = [*argv[1:2], "--help"]
     if argv[:1] == ["demo"]:
         from prefixwise import demo
         return demo.run(argv[1:])
+    if argv[:1] == ["optimize"]:
+        return _optimize(argv[1:])
     parser = build_parser()
-    if argv[:1] == ["help"]:  # `prefixwise help` and `prefixwise help <command>`
-        if argv[1:2] == ["demo"]:
-            from prefixwise import demo
-            return demo.run(["--help"])
-        argv = [*argv[1:2], "--help"]
     args = parser.parse_args(argv)
     if getattr(args, "func", None) is None:
         print(GETTING_STARTED)
