@@ -91,7 +91,9 @@ judged, nothing to change) or `not_determined` (`gaps` says what the report coul
 findings cover: the window, the times of the first and last request, the models, and the dates of the price tables.
 It does not say which work the requests were. `cached_count_missing` counts the answered requests whose usage had no
 cached-token count, whatever their cause (on rows recorded before this was kept, only those with no other cause), and
-`impossible_counts` those with more cached tokens than prompt tokens. Either one rules out `none_needed`. `waste` is
+`impossible_counts` those with more cached tokens than prompt tokens. Either one rules out `none_needed`.
+`usage_only` counts the requests imported from a usage log's lines, which hold no request body: they are in the
+totals, were not judged, are in no cause's count but `unknown`'s, and rule out `none_needed` too. `waste` is
 ordered by tokens; `first.ranked_by` says whether the decision was made by `cost` or by `tokens`.
 
 ### `GET /api/v1/prices`
