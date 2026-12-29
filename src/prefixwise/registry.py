@@ -5,7 +5,7 @@ import re
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from . import accelerator, execution, trace_file as trace
+from . import accelerator, execution, generation, repeated, trace_file as trace
 from .trace_file import TraceFileError, _regular
 
 _APP = re.compile(r"[a-z][a-z0-9-]{0,62}")
@@ -188,6 +188,10 @@ def _measurements(report, verbose):
         yield (f"Retry/replay flagged on {retry['flagged']:,} of {trace._n(retry['judged'], 'call')} with verdicts. "
                "Not a count of retry attempts.")
 
+    if phases := observed.get("generation"):
+        yield from generation.render(phases, verbose)
+    if matches := observed.get("repeated"):
+        yield from repeated.render(matches, verbose)
     if gpu := report.get("accelerator"):
         yield from accelerator.render(gpu, verbose)
 

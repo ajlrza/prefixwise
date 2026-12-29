@@ -29,6 +29,7 @@ import stat
 import sys
 from collections import Counter
 
+from . import generation, repeated
 from .classifier import CACHE_NOT_REPORTED, NO_CACHED_COUNT, SHED_UNDER_LOAD, MissCause
 from .findings import CAUSE_PLAIN, ranked
 from .ledger import SCHEMA_VERSION
@@ -72,6 +73,7 @@ GAP_PLAIN = {
     "unknown_operation": "records with nothing read here that says what kind of call they are",
 }
 _UNJOINED = ("missing_identity", "duplicate_id", "cycle", "several_roots")
+_LINK_GAPS = (*_UNJOINED, "missing_parent")
 
 RANKED_TEXT = ("Listed by the tokens the verdicts in this file mark avoidable. The order says what to test first, "
                "not what a fix would save.")
@@ -321,8 +323,8 @@ def _ledger_record(row: dict, seen: set, gaps: Counter) -> dict:
 
 
 def _attributes(holder: dict, what: str) -> dict:
-    """Read strings, integers and booleans. Reduce the cost and secondary causes to flags;
-    never keep arrays, doubles or bytes (message text can travel in those)."""
+    """Read scalars, with doubles restricted to explicit metrics and request settings.
+    Reduce the cost and secondary causes to flags; never keep arrays or bytes."""
     items = holder.get("attributes", [])
     _need(isinstance(items, list), f"{what} attributes are not a list")
     out = {}
@@ -331,6 +333,10 @@ def _attributes(holder: dict, what: str) -> dict:
         _need(isinstance(key, str) and key not in out, f"{what} attributes are malformed or repeat a key")
         value = item.get("value")
         kind, x = next(iter(value.items())) if isinstance(value, dict) and len(value) == 1 else (None, None)
+        if kind == "doubleValue" and (key == generation._CHUNK or key in repeated.DOUBLE_SETTINGS):
+            ok = type(x) in (int, float) and -sys.float_info.max <= x <= sys.float_info.max
+            out[key] = float(x) if ok else _UNREAD
+            continue
         if key == "prefixwise.cost_usd":
             out[key] = kind == "doubleValue" and _priced(x)
             continue
@@ -343,7 +349,9 @@ def _attributes(holder: dict, what: str) -> dict:
         if kind == "intValue" and isinstance(x, str) and re.fullmatch(r"-?[0-9]{1,20}", x):
             # OTLP JSON writes a 64-bit integer as a string. Require canonical nanoseconds.
             number = int(x)
-            canonical = key in ("prefixwise.reply_ns", "prefixwise.process_cpu_ns")
+            canonical = key in ("prefixwise.reply_ns", "prefixwise.process_cpu_ns", "prefixwise.queue_wait_ns",
+                                "prefixwise.first_token_ns", "prefixwise.decode_ns", "gen_ai.usage.output_tokens",
+                                "gen_ai.request.choice.count")
             x = number if not canonical or str(number) == x else _UNREAD
         if kind == "boolValue":
             ok = isinstance(x, bool)
@@ -506,6 +514,7 @@ def _load_bytes(raw: bytes, path: str | None, max_bytes: int, max_records: int) 
     source, line = None, None
     records, ids, clocks, seen, gaps = [], [], [], set(), Counter()
     scope = None
+    groups = repeated.Groups()
 
     try:
         for line, doc in _documents(text):
@@ -535,6 +544,7 @@ def _load_bytes(raw: bytes, path: str | None, max_bytes: int, max_records: int) 
                 if kind == "ledger":
                     gaps["flat_ledger"] += 1
                     record = _ledger_record(item, seen, gaps)
+                    record.update(generation.read_ledger(item))
                 else:
                     # A second span can carry the same verdict even when both span ids are unique.
                     if "prefixwise.request_id" in attrs:
@@ -544,6 +554,8 @@ def _load_bytes(raw: bytes, path: str | None, max_bytes: int, max_records: int) 
                                 _hex_id(item["spanId"], 16, "span id") if "spanId" in item else None,
                                 "" if parent_id == "" else _hex_id(parent_id, 16, "parent span id")))
                     record = _span_record(item, attrs, gaps)
+                    record.update(generation.read_span(item, attrs))
+                    record.update(groups.read_span(item, attrs))
                     clocks.append((_span_start(item, record), attrs.get("prefixwise.reply_ns")))
                 if record["operation"] == "unknown":
                     gaps["unknown_operation"] += 1
