@@ -183,11 +183,20 @@ read, how many had a verdict, and how many were left out, by why), `findings` an
 `support` (`review` or `observe`), so a consumer can tell a cause Prefixwise named from a bare count. From Python:
 `prefixwise.trace_file.inspect_file(path)` returns the same dict and raises `TraceFileError` for a file it refuses.
 
+## Diagnose a trace file
+
+`prefixwise diagnose run.json` (or `prefixwise diagnose --file run.json`) adds [execution and latency](#execution-and-latency)
+and [agent findings](#agent-findings) to the cache review. Pass a finished OTLP JSON file or ledger JSON Lines
+export, not a link. The limits are 8 MiB and 20,000 rows or spans. Nothing is registered or written.
+The report says `file` instead of the path (`"app": "file"` in `--json`). `PREFIXWISE_REGISTRY` is ignored;
+use `--app` and `--registry` only for named exports. In Python, `prefixwise.registry.diagnose_file(path)`
+returns the same dict as `--json`.
+
 ## Named exports
 
 To review the same workload more than once, give its export a name. An app here is **one saved file**,
 not an installed program. The five commands from `discover` through `diagnose` only read local data. They never import the app, replay
-requests, call a model or change the export. For a one-off file use [inspect](#reading-a-trace-file-prefixwise-inspect).
+requests, call a model or change the export. For a one-off file use [diagnose](#diagnose-a-trace-file) or [inspect](#reading-a-trace-file-prefixwise-inspect).
 
 Try it with a synthetic ledger in a fresh directory:
 

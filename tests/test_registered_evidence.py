@@ -34,6 +34,9 @@ def test_optional_evidence_does_not_require_a_cache_verdict(tmp_path, capsys):
         raw = capsys.readouterr().out
         report = json.loads(raw)
         assert report == registry.app_report(tmp_path, "sample", view, gpu_csv=gpu)
+        if view == "diagnose":
+            assert main([view, str(path), "--gpu-csv", str(gpu), "--json"]) == 0
+            assert json.loads(capsys.readouterr().out) == dict(report, app="file")
         assert report.pop("accelerator")["devices"][0]["min_headroom_mib"] == 0
         assert report == registry.app_report(tmp_path, "sample", view)
         assert report["observations"]["generation"]["paired"]["decode_longer"] == 2

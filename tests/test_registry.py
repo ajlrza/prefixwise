@@ -49,6 +49,57 @@ def test_named_views_match_inspect_and_do_not_write(tmp_path, capsys, monkeypatc
     assert list(tmp_path.rglob("*")) == [path.parent, path]
 
 
+@pytest.mark.parametrize("doc", [waste(0, "history_edit", 500), otlp(chat(1))])
+def test_diagnose_file_matches_named_export_without_a_registry(tmp_path, monkeypatch, capsys, doc):
+    path = register(tmp_path, doc)
+    expected = dict(registry.app_report(tmp_path, "sample", "diagnose"), app="file")
+    path = path.rename(tmp_path / f"my {MARK}.json")
+    (tmp_path / "sample").rmdir()
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    assert main(["diagnose", str(path), "--json"]) == 0
+    raw = capsys.readouterr().out
+    assert MARK not in raw and json.loads(raw) == expected
+    monkeypatch.setenv("PREFIXWISE_REGISTRY", str(tmp_path / "missing"))
+    assert main(["diagnose", "--file", str(path), "--verbose"]) == 0
+    assert capsys.readouterr().out == registry.render("diagnose", expected, True) + "\n"
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_diagnose_requires_one_source(capsys):
+    for args in ([], ["--file", MARK, "--app", "sample"], [MARK, "--app", "sample"], [MARK, "--file", MARK]):
+        with pytest.raises(SystemExit) as exc:
+            main(["diagnose", *args])
+        assert exc.value.code == 2 and MARK not in capsys.readouterr().err
+    assert main(["diagnose", "--file", MARK, "--registry", MARK]) == 2
+    err = capsys.readouterr().err
+    assert "--registry" in err and MARK not in err
+
+
+def test_diagnose_file_refuses_unsafe_inputs_without_echoing_them(tmp_path, capsys):
+    target = register(tmp_path, row())
+    path = tmp_path / MARK
+
+    def refused():
+        assert main(["diagnose", "--file", str(path), "--json"]) == 2
+        out, err = capsys.readouterr()
+        assert not out and err and MARK not in err and str(tmp_path) not in err
+
+    refused()  # missing
+    for create in (lambda: path.symlink_to(target), lambda: os.link(target, path), lambda: os.mkfifo(path)):
+        create()
+        refused()
+        path.unlink()
+    path.write_text(json.dumps(row()) + '\n{"' + MARK + '": NaN}')
+    refused()
+    with path.open("wb") as f:
+        f.truncate(trace_file.MAX_BYTES + 1)
+    refused()
+    path.unlink()
+    path.mkdir()
+    refused()
+
+
 def timed(operation, n, parent, start, end, **attrs):
     return dict(span(n, parent, gen_ai__operation__name=operation, **attrs),
                 startTimeUnixNano=str(start), endTimeUnixNano=str(end))
@@ -329,9 +380,14 @@ def test_agent_example_leads_with_findings_and_keeps_review(tmp_path, capsys):
     assert main(["diagnose", *args, "--json"]) == 0
     raw = capsys.readouterr().out
     assert "lookup" not in raw and json.loads(raw)["review"] == trace_file.inspect_file(str(path))["review"]
+    assert main(["diagnose", str(path)]) == 0
+    assert capsys.readouterr().out == text.replace("sample:", "file:", 1)
     for extra in ([], ["--verbose"], ["--json"]):
         assert main(["diagnose", *args, "--show-tool-names", *extra]) == 0
-        assert "lookup" in capsys.readouterr().out
+        named = capsys.readouterr().out
+        assert "lookup" in named
+        assert main(["diagnose", "--file", str(path), "--show-tool-names", *extra]) == 0
+        assert capsys.readouterr().out == named.replace("sample", "file", 1)
     for command in (["observe", *args], ["inspect", str(path)]):
         assert main([*command, "--json"]) == 0
         assert "lookup" not in capsys.readouterr().out

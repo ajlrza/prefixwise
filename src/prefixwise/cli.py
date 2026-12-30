@@ -1501,11 +1501,16 @@ def cmd_registered(args) -> int:
     from . import registry
 
     try:
-        root = _registry_root(args)
         if args.command == "discover":
-            report = {"apps": registry.discover(root)}
+            report = {"apps": registry.discover(_registry_root(args))}
+        elif args.command == "diagnose" and args.app is None:
+            if args.registry is not None:
+                raise registry.TraceFileError("--registry requires --app, not a trace file")
+            path = args.file if args.file is not None else args.path
+            report = registry.diagnose_file(path, gpu_csv=args.gpu_csv, show_tool_names=args.show_tool_names)
         else:
-            report = registry.app_report(root, args.app, args.command, gpu_csv=getattr(args, "gpu_csv", None),
+            report = registry.app_report(_registry_root(args), args.app, args.command,
+                                         gpu_csv=getattr(args, "gpu_csv", None),
                                          show_tool_names=getattr(args, "show_tool_names", False))
     except registry.TraceFileError as exc:
         print(f"prefixwise: {exc}", file=sys.stderr)
@@ -1882,16 +1887,22 @@ def build_parser() -> argparse.ArgumentParser:
         ("describe", "show the source, layers and operations in a named export"),
         ("doctor", "check a named export for gaps in cache evidence"),
         ("observe", "measure operations, sibling overlap, latency and cache usage in a named export"),
-        ("diagnose", "show execution patterns, latency, cache causes and what to test in a named export"),
+        ("diagnose", "show execution patterns, latency, cache causes and what to test in a trace file or named export"),
     ):
         p = sub.add_parser(name, help=help_text, description=help_text.capitalize() + ".", allow_abbrev=False,
                            epilog="Offline only. Reads <registry>/<app>/trace.jsonl, never runs an app.")
         p.add_argument("--registry", metavar="DIR", help="directory of named exports (default: PREFIXWISE_REGISTRY)")
-        if name != "discover":
-            p.add_argument("--app", required=True, help="registered name from prefixwise discover")
+        app_help = "registered name from prefixwise discover"
         if name == "diagnose":
+            p.epilog = "Offline only. Choose PATH, --file PATH or --app APP. Only --app uses a registry."
+            source = p.add_mutually_exclusive_group(required=True)
+            source.add_argument("path", nargs="?", metavar="PATH", help="OTLP JSON or a ledger export (JSON Lines)")
+            source.add_argument("--file", metavar="PATH", help="same as the positional PATH")
+            source.add_argument("--app", help=app_help)
             p.add_argument("--show-tool-names", action="store_true", help="include simple tool identifiers in "
                            "findings instead of aliases; names can be sensitive")
+        elif name != "discover":
+            p.add_argument("--app", required=True, help=app_help)
         if name in ("observe", "diagnose"):
             p.add_argument("--gpu-csv", metavar="PATH", help="also summarize a separate nvidia-smi CSV "
                            "(timestamp,index,utilization.gpu,memory.used,memory.total); not per request")
