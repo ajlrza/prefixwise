@@ -3,8 +3,10 @@
     prefixwise serve      run the proxy (ledger on disk by default)
     prefixwise report     where tokens went: totals, causes, sessions, tasks
     prefixwise task       record a task outcome (success / failure)
+    prefixwise outcomes   check task coverage and cost per success
     prefixwise request    show one request's verdict by request id
     prefixwise explain    offline: why does the cache miss between requests?
+    prefixwise inspect    offline: what a trace file holds, and what it supports saying
     prefixwise fixes      which fixes would save the most, from your own ledger
     prefixwise prices     the dated price table used for dollar costs
     prefixwise keys       scoped keys for serve and collect: new, list, revoke
@@ -320,6 +322,8 @@ def _report_session(led, session: str, as_json: bool, since: float | None = None
         return 0
     from .classifier import CACHE_NOT_REPORTED
     blind = {t["turn"] for t in turns if (t.get("evidence") or "").startswith(CACHE_NOT_REPORTED)}  # the server gave no count
+    missing = {t["turn"] for t in turns if t.get("detail") == "usage_only" and t["hit_rate"] is None}
+    blind.update(missing)
     prompt = sum(t["prompt_tokens"] or 0 for t in turns)
     cached = sum(t["cached_tokens"] or 0 for t in turns)
     avoidable = sum(t["avoidable_tokens"] or 0 for t in turns)
@@ -328,13 +332,13 @@ def _report_session(led, session: str, as_json: bool, since: float | None = None
     models = sorted({t["model"] for t in turns if t.get("model")})
     agents = sorted({t["agent_id"] for t in turns if t.get("agent_id")})
     print(f"Session {sid}: {len(turns)} requests, {_fmt_int(prompt)} prompt tokens, "
-          f"cache hit rate {'not reported by the server' if blind else _fmt_pct(cached / prompt) if prompt else '-'}, "
+          f"cache hit rate {'unknown' if missing else 'not reported by the server' if blind else _fmt_pct(cached / prompt) if prompt else '-'}, "
           f"{_fmt_int(avoidable)} avoidable" + (f", cost {_fmt_usd(cost)}" if priced else "")
           + (f" ({len(priced)} of {len(turns)} priced)" if priced and len(priced) < len(turns) else "")
           + (f"   ({', '.join(models)})" if len(models) == 1 else ""))
     from .findings import BILL_PARTS, bill_line, floor_advice
     split = [t for t in turns if t.get("cost_cache_read") is not None]
-    if split:
+    if split and not missing:
         b = {k: sum(t[f"cost_{k}"] or 0 for t in split) for k, _ in BILL_PARTS}
         b.update(total=sum(b.values()), requests=len(split), requests_priced=len(priced))
         for line in (bill_line(b), floor_advice(b)):
@@ -447,6 +451,10 @@ def cmd_report(args) -> int:
     args.by = args.by or "cause"
     summary = led.summary(since=since, until=until)
     rows = led.rollup(args.by, since=since, until=until)[: args.limit]
+    # The legacy rollup has no coverage column per group. Do not present partial counts as hit rates.
+    incomplete = found.get("usage_only") and found["summary"]["cache_hit_rate"] is None
+    if incomplete:
+        summary["cache_hit_rate"] = None
     if args.json:
         print(json.dumps({"findings": found, "summary": summary, "by": args.by, "rows": rows}, indent=2))
         return 0
@@ -499,7 +507,7 @@ def cmd_report(args) -> int:
     empty = _EMPTY_GROUP.get(args.by, "(none)")
     print(_table([[r[args.by] if r[args.by] is not None else empty, _fmt_int(r["requests"]),
                    _fmt_int(r["prompt_tokens"]), _fmt_pct(r["cached_tokens"] / r["prompt_tokens"])
-                   if r["prompt_tokens"] else "-", _fmt_int(r["avoidable_tokens"]),
+                   if r["prompt_tokens"] and not incomplete else "-", _fmt_int(r["avoidable_tokens"]),
                    _fmt_int(r["waste_requests"]), _fmt_int(r["tokens_per_successful_task"]),
                    _fmt_usd(r["cost"]) if r["priced_requests"] else "-",
                    _fmt_usd(r["avoidable_cost"]) if r["priced_requests"] else "-"]
@@ -702,6 +710,48 @@ def _until(r: dict) -> str:
     then = f", then {_rate(later.get('input'))} / {_rate(later.get('cache_read'))} / {_rate(later.get('output'))}" \
         if later else ""
     return r.get("valid_until", "") + then
+
+
+def cmd_outcomes(args) -> int:
+    from . import api, metrics
+    from .findings import _small
+
+    try:
+        since = api._time(args.since, "--since")
+        until = api._time(args.until, "--until")
+        led = _open_existing_ledger(args)
+        try:
+            r = metrics.outcomes(led, since, until)
+        finally:
+            led.close()
+    except (api.ApiError, ValueError) as exc:
+        print(f"prefixwise: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(r, indent=2, allow_nan=False))
+        return 0
+    scope = "in the selected window" if since is not None or until is not None else "in the ledger"
+    print(f"Current task outcomes for requests {scope}")
+    print(f"Task labels: {r['tasks_resolved']} of {r['tasks_total']} resolved "
+          f"({r['tasks_successful']} successful, {r['tasks_failed']} failed), {r['tasks_unresolved']} unresolved")
+    if r["tasks_cut"]:
+        print(f"Tasks with requests outside the window: {r['tasks_cut']}")
+    if r["tasks_mixed_scope"]:
+        print(f"Indeterminate outcomes: IDs spanning different org, team or project labels: {r['tasks_mixed_scope']}")
+    print(f"Requests: {r['requests_all']} total ({r['requests_unassigned']} without a task); "
+          f"{r['requests_priced']} priced, {r['requests_unpriced']} unpriced, {r['requests_failed']} failed")
+    if r["priced_cost_usd"] is not None:
+        print(f"Estimated cost of priced requests only: {_small(r['priced_cost_usd'])}")
+    if r["blockers"]:
+        labels = {"tasks_unresolved": "unresolved tasks", "tasks_cut": "partial tasks",
+                  "tasks_mixed_scope": "ambiguous task IDs", "requests_unassigned": "requests without a task",
+                  "requests_failed": "failed requests", "requests_unpriced": "unpriced requests",
+                  "no_success": "no recorded success", "cost_overflow": "cost overflow"}
+        reasons = ", ".join(labels[b] for b in r["blockers"])
+        print(f"Cost per successful task unavailable: {reasons}")
+    else:
+        print(f"Estimated cost per successful task (including failed tasks): {_small(r['cost_per_successful_task_usd'])}")
+    return 0
 
 
 def cmd_task(args) -> int:
@@ -1036,13 +1086,58 @@ def _emit_check(rep, args) -> int:
     return rep.exit_code
 
 
+def _export_rows(conn, where, params):
+    cur = conn.execute(f"SELECT * FROM entries{where} ORDER BY id", params)
+    return [d[0] for d in cur.description], cur
+
+
+def _json_line(names, row):
+    return json.dumps(dict(zip(names, row))) + "\n"
+
+
+def _register_export(args, where, params):
+    import sqlite3
+
+    from . import ledger, registry
+
+    try:
+        root = _registry_root(args)
+        if not registry._regular(os.lstat(args.ledger)):
+            raise registry.TraceFileError("--ledger must name a regular ledger file without links")
+        with ledger.read_only(args.ledger) as conn:
+            names, rows = _export_rows(conn, where, params)
+            # Never forward arbitrary columns (e.g. a prompt) from a different SQLite schema.
+            if set(names) != {"id", "recorded_at", *ledger._COLUMNS}:
+                raise registry.TraceFileError("registration requires a current Prefixwise ledger")
+            selected = f"SELECT session_id FROM entries{where}"
+            if conn.execute(f"SELECT 1 FROM ({selected}) WHERE {ledger._SCRUB_WHERE} LIMIT 1", params).fetchone():
+                raise registry.TraceFileError("ledger needs a session id migration before registration")
+            registry._register(root, args.register, (_json_line(names, row).encode() for row in rows))
+    except registry.TraceFileError as exc:
+        print(f"prefixwise: {exc}", file=sys.stderr)
+        return 2
+    except (sqlite3.Error, OSError, TypeError, ValueError, OverflowError):
+        print("prefixwise: cannot register export; check the ledger and registry", file=sys.stderr)
+        return 2
+    print(f"registered {args.register}; protect this snapshot as sensitive ledger metadata", file=sys.stderr)
+    return 0
+
+
 def cmd_export(args) -> int:
     """Raw ledger rows (facts, never prompt text) as JSONL or CSV, oldest first."""
     import csv
 
     from . import api, metrics
 
-    led = _open_existing_ledger(args)
+    if args.register is not None:
+        if not args.ledger or args.baseline or args.format != "jsonl" or args.output is not None:
+            print("prefixwise: --register requires explicit --ledger and JSONL without --baseline or -o", file=sys.stderr)
+            return 2
+    else:
+        if args.registry is not None:
+            print("prefixwise: export --registry requires --register", file=sys.stderr)
+            return 2
+        led = _open_existing_ledger(args)
     if args.baseline:
         from .check import BASELINE_FILE, baseline_from_ledger
         if args.where or args.format != "jsonl":
@@ -1073,9 +1168,12 @@ def cmd_export(args) -> int:
             raise ValueError(f"--where takes FIELD=VALUE (for example --where cause=ttl_expired), not {bad[0]!r}")
         filters = dict(f.split("=", 1) for f in args.where)
         where, params = metrics._where(filters, since, None)
-    except (ValueError, api.ApiError) as exc:
-        print(f"prefixwise: {exc}", file=sys.stderr)
+    except (ValueError, api.ApiError, OverflowError) as exc:
+        message = "invalid --since or --where filter" if args.register is not None else exc
+        print(f"prefixwise: {message}", file=sys.stderr)
         return 2
+    if args.register is not None:
+        return _register_export(args, where, params)
     if args.output:  # owner-only, like the ledger itself
         try:
             out = os.fdopen(os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", newline="")
@@ -1085,8 +1183,7 @@ def cmd_export(args) -> int:
     else:
         out = sys.stdout
     with led.reader() as conn:
-        cur = conn.execute(f"SELECT * FROM entries{where} ORDER BY id", params)
-        names = [d[0] for d in cur.description]
+        names, cur = _export_rows(conn, where, params)
         writer = csv.writer(out) if args.format == "csv" else None
         if writer:
             writer.writerow(names)
@@ -1096,7 +1193,7 @@ def cmd_export(args) -> int:
             if writer:
                 writer.writerow(row)
             else:
-                out.write(json.dumps(dict(zip(names, row))) + "\n")
+                out.write(_json_line(names, row))
     if args.output:
         out.close()
         print(f"wrote {n} rows to {args.output}", file=sys.stderr)
@@ -1135,6 +1232,10 @@ def cmd_import(args) -> int:
         stats = _import_gateway(os.path.expanduser(args.path), path, args, since)
         if stats is None:
             return 1
+        if stats.get("source") == "block_trace":
+            from .block_trace import render
+            print(json.dumps(stats, indent=2) if args.json else render(stats))
+            return 0
         led = Ledger(path)
     else:
         root = os.path.expanduser(args.path or home)
@@ -1189,6 +1290,8 @@ def cmd_import(args) -> int:
         for r in rows:
             cost = f"${r['cost_usd']:,.2f}" if r["cost_usd"] is not None else "-"
             hit = f"{r['cache_hit_rate']:.0%}" if r["cache_hit_rate"] is not None else "-"
+            if found.get("usage_only") and found["summary"]["cache_hit_rate"] is None:
+                hit = "-"
             print(f"  {r['agent']:<30} {r['requests']:>6,} requests  {hit:>4} from cache  {cost:>10}")
     with led.reader() as conn:
         unpriced = [m for (m,) in conn.execute(
@@ -1197,11 +1300,23 @@ def cmd_import(args) -> int:
             (window["since"], window["until"]))]
     if unpriced:
         print(f"\nNo prices for {', '.join(unpriced)}: add rates with PREFIXWISE_PRICES (see `prefixwise prices`).")
+    bare = stats.get("usage_only") or 0  # a gateway log's lines with no request body: recorded, not judged
     if gateway:
-        print("\nAbout these numbers: every logged request was replayed through the proxy's own pipeline on the "
-              "log's clock, so each verdict is the one the proxy would have given live; prompts were read to "
-              "fingerprint them and are not stored. Without a conversation id in the log, a user's conversations "
-              "share one session. Dollars are list prices from the dated table unless --prices gives yours.")
+        about = []
+        if bare < stats["imported"]:
+            about.append(f"every logged request{' that has its body' if bare else ''} was replayed through the "
+                         "proxy's own pipeline on the log's clock, so each verdict is the one the proxy would have "
+                         "given live; prompts were read to fingerprint them and are not stored. Without a "
+                         "conversation id in the log, a user's conversations share one session.")
+        if bare:
+            about.append(f"{bare:,} request{' was' if bare == 1 else 's were'} logged without a request body, so "
+                         "nothing of their prompts was compared and they were not judged: their rows hold the log's "
+                         "token counts, cache reads and timings, and no cause. For causes, import a log that has "
+                         "each request's body and its response, or record the traffic live (`prefixwise serve`, "
+                         "the LiteLLM callback).")
+        about.append("Dollars are list prices from the dated table unless --prices gives yours"
+                     + ("; the log's own cost is not read." if bare else "."))
+        print("\nAbout these numbers: " + " ".join(about))
     else:
         print("\nAbout these numbers: they come from the logs, which hold each response's usage and what changed "
               "between requests, not the prompt itself, so causes are inferred and a miss the log cannot explain is "
@@ -1209,22 +1324,45 @@ def cmd_import(args) -> int:
               "usage is worth, not what you paid.")
     print(f"\nLedger: {path}. The import keeps its own ledger, so read it with --ledger:\n"
           f"  prefixwise report --ledger {path} --detail\n"
-          f"  prefixwise report --ledger {path} --session latest")
+          f"  prefixwise report --ledger {path} --session latest"
+          + (f"\n  prefixwise report --ledger {path} --by model      (or session_id, team: where the tokens went)"
+             if bare else ""))
     return 0
 
 
 def _import_gateway(log_path: str, ledger_path: str, args, since: float | None) -> dict | None:
-    """Read a gateway's JSON Lines request log and replay it into the ledger (prefixwise.gateway_import)."""
-    from .gateway_import import ended, read_log_counts, replay
+    """Read a gateway's JSON Lines request log and replay it into the ledger (prefixwise.gateway_import). Its lines
+    with no request body (a usage log's) cannot be replayed: they are recorded as rows that were not judged."""
+    from .gateway_import import ended, read_log_counts, record_usage_only, replay
 
-    entries, bad, repeated = read_log_counts(log_path)
-    # A repeat is in the window when the request it repeats is.
-    dups = sum(1 for i in repeated if since is None or ended(entries[i]) >= since)
+    usage: list = []
+    trace: list = []
+    entries, bad, repeated = read_log_counts(log_path, usage_only=usage, trace=trace)
+    if not entries and not usage and trace:
+        from .block_trace import summarize
+        if since is not None or args.append or args.engine or args.prices or args.ledger:
+            print("prefixwise: a block trace is read-only and its timestamps only order requests; "
+                  "omit --since, --append, --engine, --prices and --ledger", file=sys.stderr)
+            return None
+        skipped = bad - len(trace)
+        if skipped:
+            print(f"prefixwise: skipped {skipped} line(s) without a valid timestamp, input_length, "
+                  "output_length or hash_ids, or with invalid cache or block metadata", file=sys.stderr)
+        return summarize(trace, skipped)
+    if trace:
+        print(f"prefixwise: {len(trace)} block trace line(s) among the skipped lines; "
+              "use a separate file to summarize their prefixes", file=sys.stderr)
     # The window holds the requests that ended at or after --since: a request is recorded when it ends.
+    usage = [u for u in usage if since is None or ended(u) >= since]
+    # A repeat is in the window when the request it repeats is.
+    dups = sum(1 for i in repeated if since is None or ended(entries[i]) >= since) + sum(u["repeats"] for u in usage)
     in_window = [e for e in entries if since is None or ended(e) >= since]
-    if not in_window:
-        print(f"prefixwise: no usable requests in {log_path}" + (f" ({bad} lines without a request body, a "
-              "response or a start time)" if bad else ""), file=sys.stderr)
+    # What a usable line is, in either form.
+    needs = ("a request (its body, a response and a start time) nor a usage log's line (a model, token counts and "
+             "a start time)")
+    if not in_window and not usage:
+        print(f"prefixwise: no usable requests in {log_path}"
+              + (f" ({bad} lines that are neither {needs})" if bad else ""), file=sys.stderr)
         return None
     if os.path.exists(ledger_path) and not getattr(args, "append", False):
         print(f"prefixwise: {ledger_path} exists; importing a log into it again would count its requests "
@@ -1236,8 +1374,8 @@ def _import_gateway(log_path: str, ledger_path: str, args, since: float | None) 
         before = conn.execute("SELECT COALESCE(MAX(id), 0) FROM entries").fetchone()[0]
     # The whole log is replayed, so the first turns in the window are compared with their earlier
     # turns as live; only rows inside the window are kept.
-    st = replay(entries, ledger_path, engine=getattr(args, "engine", None),
-                prices=getattr(args, "prices", None) or os.environ.get("PREFIXWISE_PRICES"), count_since=since)
+    prices = getattr(args, "prices", None) or os.environ.get("PREFIXWISE_PRICES")
+    st = replay(entries, ledger_path, engine=getattr(args, "engine", None), prices=prices, count_since=since)
     if since is not None:
         led = Ledger(ledger_path)
         conn = led.conn  # before the lock: it commits what other Ledgers on the file have queued
@@ -1250,12 +1388,17 @@ def _import_gateway(log_path: str, ledger_path: str, args, since: float | None) 
                 conn.execute("DELETE FROM tasks WHERE task_id = ? AND NOT EXISTS "
                              "(SELECT 1 FROM entries WHERE task_id = ?)", (task, task))
             conn.commit()
+    bare = record_usage_only(usage, ledger_path, prices=prices)
     entries = in_window
     if bad:
-        print(f"prefixwise: skipped {bad} line(s) without a request body, a response or a start time", file=sys.stderr)
-    return {"logs": 1, "imported": st["imported"], "in_window": len(entries), "skipped_known": 0,
-            "duplicates": dups, "unreadable": 0, "first": max(st["first"] or entries[0]["start"], since or 0),  # the window, not before it
-            "last": st["last"] or entries[-1]["end"], "failed": st["failed"]}
+        print(f"prefixwise: skipped {bad} line(s) that are neither {needs}", file=sys.stderr)
+    first = [t for t in (st["first"] or (entries[0]["start"] if entries else None), bare["first"]) if t is not None]
+    last = [t for t in (st["last"] or (entries[-1]["end"] if entries else None), bare["last"]) if t is not None]
+    return {"logs": 1, "imported": st["imported"] + bare["imported"], "in_window": len(entries) + len(usage),
+            "skipped_known": 0, "duplicates": dups, "unreadable": 0,
+            "first": max(min(first), since or 0) if first else None,  # the window, not before it
+            "last": max(last) if last else None, "failed": st["failed"] + bare["failed"],
+            **({"usage_only": bare["imported"]} if bare["imported"] else {})}
 
 
 def cmd_request(args) -> int:
@@ -1327,6 +1470,50 @@ def cmd_explain(args) -> int:
     return fail
 
 
+def cmd_inspect(args) -> int:
+    """Read one trace file (a ledger export or OTLP JSON), read-only: its calls, how they connect, and what it
+    supports saying about cache misses. An abstention is an answer (exit 0); a file it cannot read is exit 2."""
+    from .trace_file import MAX_BYTES, MAX_RECORDS, TraceFileError, inspect_file, render
+
+    for flag, value in (("--max-bytes", args.max_bytes), ("--max-records", args.max_records)):
+        if value is not None and value < 1:
+            print(f"prefixwise: {flag} takes a number above zero", file=sys.stderr)
+            return 2
+    try:
+        report = inspect_file(args.path, args.max_bytes or MAX_BYTES, args.max_records or MAX_RECORDS)
+    except TraceFileError as exc:
+        print(f"prefixwise: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2) if args.json else render(report))
+    return 0
+
+
+def _registry_root(args):
+    from . import registry
+
+    root = args.registry if args.registry is not None else os.environ.get("PREFIXWISE_REGISTRY")
+    if not root:
+        raise registry.TraceFileError("provide --registry DIR or set PREFIXWISE_REGISTRY")
+    return root
+
+
+def cmd_registered(args) -> int:
+    from . import registry
+
+    try:
+        root = _registry_root(args)
+        if args.command == "discover":
+            report = {"apps": registry.discover(root)}
+        else:
+            report = registry.app_report(root, args.app, args.command, gpu_csv=getattr(args, "gpu_csv", None),
+                                         show_tool_names=getattr(args, "show_tool_names", False))
+    except registry.TraceFileError as exc:
+        print(f"prefixwise: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2) if args.json else registry.render(args.command, report, args.verbose))
+    return 0
+
+
 # -- parser -----------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1339,6 +1526,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("demo", add_help=False,
                    help="start here: break the cache three ways and fix it, on a built-in mock (no key, no "
                         "network; about five seconds)")
+
+    sub.add_parser("optimize", add_help=False,
+                   help="use a separately installed optimizer (requires PREFIXWISE_OPTIMIZE_PROVIDER)")
 
     def ledger_opt(p):
         p.add_argument("--ledger", help=f"SQLite ledger file (default: $PREFIXWISE_LEDGER_PATH or ./{DEFAULT_LEDGER})")
@@ -1537,6 +1727,13 @@ def build_parser() -> argparse.ArgumentParser:
     ledger_opt(p)
     p.set_defaults(func=cmd_task)
 
+    p = sub.add_parser("outcomes", help="check task coverage and cost per success without showing IDs")
+    p.add_argument("--since", metavar="WHEN", help="requests since then: unix seconds or 24h, 7d, ...")
+    p.add_argument("--until", metavar="WHEN", help="requests before then: unix seconds or 24h, 7d, ...")
+    p.add_argument("--json", action="store_true", help="as JSON on stdout")
+    ledger_opt(p)
+    p.set_defaults(func=cmd_outcomes)
+
     p = sub.add_parser("run", help="run an agent through Prefixwise, then report on that run",
                        description="Starts the proxy on a free local port, points the agent at it with "
                                    "ANTHROPIC_BASE_URL and OPENAI_BASE_URL (the agent keeps its own keys), "
@@ -1604,16 +1801,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--format", choices=["jsonl", "csv"], default="jsonl", help="default: jsonl")
     p.add_argument("--since", metavar="WHEN", help="unix seconds, or a duration back from now: 24h, 7d")
     p.add_argument("--where", action="append", default=[], metavar="FIELD=VALUE",
-                   help="filter (repeatable): cause, session, agent, model, provider, task, api, error")
+                   help="filter (repeatable): org, cause, session, agent, model, provider, task, api, error")
     p.add_argument("-o", "--output", metavar="FILE", help="default: stdout")
     ledger_opt(p)
+    p.add_argument("--register", metavar="SLUG", help="register a new private JSONL snapshot for observe and "
+                   "diagnose (explicit --ledger required; no --baseline, CSV or -o)")
+    p.add_argument("--registry", metavar="DIR",
+                   help="existing trusted directory for --register (default: PREFIXWISE_REGISTRY)")
     p.set_defaults(func=cmd_export)
 
     p = sub.add_parser("import", help="read agent session logs (no proxy needed) and report on them")
     p.add_argument("source", choices=["claude-code", "codex", "gateway"],
                    help="whose logs: claude-code (~/.claude/projects), codex (~/.codex), or gateway: a JSON Lines "
                         "request log from a gateway or provider (one request per line: the body, the response "
-                        "with usage, when it started), replayed through the proxy's own pipeline")
+                        "with usage, when it started), replayed through the proxy's own pipeline; a line with "
+                        "no request body (a usage log: a model, token counts, a start time) is recorded as not "
+                        "judged")
     p.add_argument("--path", metavar="PATH", help="where the logs are (default: the agent's own folder; for "
                                                   "gateway, the log file or a folder of them)")
     p.add_argument("--engine", choices=["vllm", "sglang"],
@@ -1622,7 +1825,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--append", action="store_true",
                    help="gateway: add to an existing ledger (only for a log whose requests were not imported before)")
     p.add_argument("--since", metavar="WHEN", help="only requests after this: unix seconds, or 24h, 7d")
-    p.add_argument("--json", action="store_true", help="import counts as JSON, no report")
+    p.add_argument("--json", action="store_true", help="import counts as JSON, or for a gateway block trace "
+                   "(timestamp, input_length, output_length, hash_ids), shared prefix lengths per line, no ledger")
     p.add_argument("--ledger", help="SQLite ledger file (default: ./prefixwise-<source>.db, apart from a "
                                     "proxy's ledger so nothing is counted twice)")
     p.set_defaults(func=cmd_import)
@@ -1657,14 +1861,53 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fail-on-waste", action="store_true",
                    help="exit 2 if any turn is classified as waste (for CI gates on prompt changes)")
     p.set_defaults(func=cmd_explain)
+
+    p = sub.add_parser("inspect", help="offline: what a trace file holds, and what it supports saying about "
+                                       "cache misses",
+                       description="Read one trace file offline: the calls in it, how they connect by parent "
+                                   "links, and whether it supports a cache-miss review, observation only, or "
+                                   "neither. The file is a Prefixwise ledger as JSON Lines (prefixwise export, or "
+                                   "a --sink file) or OpenTelemetry traces as OTLP JSON. Nothing is written or "
+                                   "sent, and no id, name or text from the file is printed.")
+    p.add_argument("path", metavar="PATH", help="a ledger export (JSON Lines), or OTLP JSON: one "
+                                                '{"resourceSpans": [...]} object, or one per line')
+    p.add_argument("--json", action="store_true", help="the answer as JSON on stdout")
+    p.add_argument("--max-bytes", type=int, metavar="N",
+                   help="refuse a larger file (default 8388608, 8 MiB: the file is read whole)")
+    p.add_argument("--max-records", type=int, metavar="N", help="refuse a file with more rows or spans (default 20000)")
+    p.set_defaults(func=cmd_inspect)
+
+    for name, help_text in (
+        ("discover", "list named exports in a local registry"),
+        ("describe", "show the source, layers and operations in a named export"),
+        ("doctor", "check a named export for gaps in cache evidence"),
+        ("observe", "measure operations, sibling overlap, latency and cache usage in a named export"),
+        ("diagnose", "show execution patterns, latency, cache causes and what to test in a named export"),
+    ):
+        p = sub.add_parser(name, help=help_text, description=help_text.capitalize() + ".", allow_abbrev=False,
+                           epilog="Offline only. Reads <registry>/<app>/trace.jsonl, never runs an app.")
+        p.add_argument("--registry", metavar="DIR", help="directory of named exports (default: PREFIXWISE_REGISTRY)")
+        if name != "discover":
+            p.add_argument("--app", required=True, help="registered name from prefixwise discover")
+        if name == "diagnose":
+            p.add_argument("--show-tool-names", action="store_true", help="include simple tool identifiers in "
+                           "findings instead of aliases; names can be sensitive")
+        if name in ("observe", "diagnose"):
+            p.add_argument("--gpu-csv", metavar="PATH", help="also summarize a separate nvidia-smi CSV "
+                           "(timestamp,index,utilization.gpu,memory.used,memory.total); not per request")
+        output = p.add_mutually_exclusive_group()
+        output.add_argument("--json", action="store_true", help="the answer as JSON on stdout")
+        output.add_argument("--verbose", action="store_true", help="show additional detail")
+        p.set_defaults(func=cmd_registered)
     _order_commands(sub)
     return ap
 
 
 # The order `prefixwise --help` lists the commands in: what a new user reaches for first, the
 # collector (for a fleet) last. A command missing from here keeps its place after these.
-COMMAND_ORDER = ("demo", "run", "import", "serve", "report", "fixes", "check", "explain", "prices", "request",
-                 "export", "task", "prune", "collect", "keys")
+COMMAND_ORDER = ("demo", "run", "import", "serve", "report", "fixes", "check", "explain", "inspect",
+                 "discover", "describe", "doctor", "observe", "diagnose", "optimize", "prices", "request",
+                 "export", "task", "outcomes", "prune", "collect", "keys")
 
 
 def _order_commands(sub) -> None:
@@ -1693,17 +1936,52 @@ GETTING_STARTED = """Prefixwise names why each LLM request missed the prompt cac
 All commands: prefixwise --help"""
 
 
+def _optimize(argv: list[str]) -> int:
+    import re
+    from importlib.metadata import entry_points
+
+    def error(message: str) -> int:
+        print(f"prefixwise optimize: {message}", file=sys.stderr)
+        return 2
+
+    def normalized(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    provider = os.environ.get("PREFIXWISE_OPTIMIZE_PROVIDER")
+    if not provider:
+        return error("set PREFIXWISE_OPTIMIZE_PROVIDER to the distribution name of a trusted installed optimizer")
+    try:
+        found = list(entry_points(group="prefixwise.commands.v1", name="optimize"))
+        if not found:
+            return error("install a provider of prefixwise.commands.v1:optimize in this Python environment")
+        if len(found) != 1:
+            return error("multiple optimizers found; use an environment with only the trusted provider")
+        if normalized(found[0].dist.name) != normalized(provider):
+            return error("installed optimizer does not match PREFIXWISE_OPTIMIZE_PROVIDER; check the distribution name")
+        command = found[0].load()
+    except (Exception, SystemExit):  # A broken package can fail during discovery or import.
+        return error("cannot load the optimizer; check its installation and dependencies")
+    if not callable(command):
+        return error("the optimizer entry point must be callable; check the provider version")
+    try:
+        status = command(argv)
+    except Exception:  # Don't echo provider exceptions that may contain input data.
+        return error("optimizer failed; check the provider's configuration and arguments")
+    if not isinstance(status, int) or isinstance(status, bool) or not 0 <= status <= 255:
+        return error("the optimizer must return an integer exit status from 0 to 255")
+    return status
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["help"]:  # `prefixwise help` and `prefixwise help <command>`
+        argv = [*argv[1:2], "--help"]
     if argv[:1] == ["demo"]:
         from prefixwise import demo
         return demo.run(argv[1:])
+    if argv[:1] == ["optimize"]:
+        return _optimize(argv[1:])
     parser = build_parser()
-    if argv[:1] == ["help"]:  # `prefixwise help` and `prefixwise help <command>`
-        if argv[1:2] == ["demo"]:
-            from prefixwise import demo
-            return demo.run(["--help"])
-        argv = [*argv[1:2], "--help"]
     args = parser.parse_args(argv)
     if getattr(args, "func", None) is None:
         print(GETTING_STARTED)

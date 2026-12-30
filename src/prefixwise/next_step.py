@@ -37,8 +37,8 @@ FIX_PLAIN = {
 # Misses that no change to the prompt fixes, with where to look instead. Worth raising above no change needed only
 # when they are a real part of the traffic.
 _OUTSIDE = {
-    "evicted": "Give the engine more memory for its cache, or a place to offload it, and rerun.",
-    "routing_miss": "Check how requests are routed: the same conversation should reach the same cache.",
+    "evicted": "Check for cache removals and memory pressure before changing cache capacity.",
+    "routing_miss": "Check where each turn went. Test session affinity under load before changing routing.",
 }
 _OUTSIDE_SHARE = 0.1
 
@@ -84,9 +84,11 @@ def gaps(f: dict) -> list[str]:
         out.append(f"{_req(n)} came back without usage.")
     if n := f.get("shed_under_load"):
         out.append(f"{_req(n)} {'was' if n == 1 else 'were'} not judged: the edge was under load.")
+    if n := f.get("usage_only"):
+        out.append(f"{_req(n)} {'was' if n == 1 else 'were'} not judged: logged without a request body.")
     # The `unknown` rows, less those said above (findings._not_judged).
     unknown = sum(u.get("requests") or 0 for u in f.get("unexplained") or [])
-    unknown -= (f.get("cache_not_reported") or 0) + (f.get("shed_under_load") or 0)
+    unknown -= (f.get("cache_not_reported") or 0) + (f.get("shed_under_load") or 0) + (f.get("usage_only") or 0)
     if unknown > 0:
         out.append(f"The cause was not determined for {_req(unknown)}.")
     if not f["waste"] and s.get("avoidable_tokens"):
@@ -345,7 +347,8 @@ def _problem(f) -> str | None:
     for k in _COVERAGE_COUNTS:
         if not _count(f.get(k)):
             return f"{k} is missing or malformed"
-    for k in ("cached_count_missing", "impossible_counts"):  # (not in a report from before they were counted)
+    # (not in a report from before they were counted)
+    for k in ("cached_count_missing", "impossible_counts", "usage_only"):
         if k in f and not _count(f[k]):
             return f"{k} is malformed"
     for k in ("cost_usd", "avoidable_cost_usd", "cache_hit_rate"):

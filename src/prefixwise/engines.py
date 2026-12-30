@@ -53,6 +53,7 @@ import threading
 import time
 from array import array
 from collections import OrderedDict
+from typing import NamedTuple
 
 GPU = (None, "GPU")
 FULL_KINDS = (None, "full_attention", "mla_attention", "sink_full_attention")
@@ -253,6 +254,7 @@ class EngineEvents:
             self._checks[token] = {"session": session_id, "at": at, "keys": keys, "window": window,
                                    "lost": {k for k in keys if k not in self._alive},
                                    "block_size": prev.block_size if prev else None,
+                                   "seen": prev.seen if prev else 0,
                                    "concurrent": concurrent or bool(prev and prev.mixed),
                                    "restored_elsewhere": False, "errors": self._errors()}
             while len(self._checks) > self.max_sessions:  # requests that never completed
@@ -357,15 +359,18 @@ class EngineEvents:
 
     def _settle(self, asked: float | None = None, end: float | None = None) -> bool:
         """Wait until the stream has caught up with `asked` (default now): a batch stamped
-        later was read (busy engine), or the socket was found empty (idle engine). False if
-        that did not happen by `end` (default settle_seconds from now)."""
+        later was read (busy engine), or the socket was found empty later (idle engine).
+        Strictly later: the clock can give one reading twice (it steps in microseconds; in
+        15.6 ms on Windows before Python 3.13), and what was seen at the reading `asked` got
+        may have come before it, with a removal in between still unread. False if that did
+        not happen by `end` (default settle_seconds from now)."""
         if self._thread is None:
             return True
         asked = time.time() if asked is None else asked
         end = asked + self.settle_seconds if end is None else end
         while True:
             offset = self._clock_offset or 0.0
-            if self._drained_at >= asked or self._latest_ts + offset >= asked:
+            if self._drained_at > asked or self._latest_ts + offset > asked:
                 return True
             if time.time() >= end:
                 return False
@@ -476,6 +481,14 @@ def _lookup(host: str, port: int) -> set:
 
 def _address(ip: str, port: int) -> str:
     return f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+
+
+class PartialRoute(NamedTuple):
+    """Matching prefix still on another GPU beyond a partial read, not a prediction of savings."""
+    previous: str
+    served: str
+    read_tokens: int
+    extra_prefix_tokens: int
 
 
 class EngineFleet:
@@ -660,6 +673,63 @@ class EngineFleet:
         if entry is not None:
             for s, t in zip(entry[2], entry[1]):
                 s.discard(t)
+
+    def partial_route(self, token: int, cached_tokens: int | None, prompt_tokens: int, *,
+                      complete_ordered_replay: bool = False) -> PartialRoute | None:
+        """Inspect a partial hit just before request_done, without consuming the check.
+
+        Only for a quiescent, offline vLLM replay. The caller must attest that every
+        cache's events are complete and in order, with full reports of prompt blocks.
+        """
+        if complete_ordered_replay is not True or self.dynamic or self._started:
+            return None
+        if (type(token) is not int or type(cached_tokens) is not int or type(prompt_tokens) is not int
+                or not 0 < cached_tokens < prompt_tokens or 2 * cached_tokens < prompt_tokens):
+            return None
+        entry = self._checks.get(token)
+        if not entry:
+            return None
+        _, tokens, sources, judgeable = entry
+        if not judgeable or sources is not self.sources or len(set(self.labels)) != len(sources):
+            return None
+        previous = served = None
+        for i, (source, t) in enumerate(zip(sources, tokens)):
+            if (type(source) is not EngineEvents or source._thread is not None or source.hybrid
+                    or source.offload_seen or source._errors() or source.stats["engine_restarts"]):
+                return None
+            check = source._checks.get(t)
+            if not check or check["concurrent"] or check["window"].mixed:
+                return None
+            if check["seen"]:
+                if previous is not None or check["seen"] != len(check["at"]):
+                    return None
+                previous, prev = i, check
+            if check["window"].seen:
+                if served is not None:
+                    return None
+                served, curr = i, check["window"]
+        if previous is None or served is None or previous == served:
+            return None
+        block = prev["block_size"]
+        if (type(block) is not int or block <= 0 or type(curr.block_size) is not int or block != curr.block_size
+                or cached_tokens % block or curr.seen != prompt_tokens // block or curr.seen != len(curr.at)):
+            return None
+        for path in (prev["at"], curr.at):
+            if len(set(path.values())) != len(path) or any(i not in path for i in range(len(path))):
+                return None
+        # A tail can survive a removed ancestor. Require a continuous path from the
+        # root, not just a match where the read stopped. The last token must run.
+        stop = 0
+        while stop < (prompt_tokens - 1) // block:
+            key = curr.at.get(stop)
+            if (not key or key[0] != 0 or key != prev["at"].get(stop) or key in prev["lost"]
+                    or sources[previous]._alive.get(key) != stop):
+                break
+            stop += 1
+        extra = stop * block - cached_tokens
+        if extra <= 0:
+            return None
+        return PartialRoute(self.labels[previous], self.labels[served], cached_tokens, extra)
 
     def request_done(self, token: int, cached_tokens: int | None, prompt_tokens: int | None = None) -> tuple:
         with self._lock:

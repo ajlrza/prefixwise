@@ -24,7 +24,26 @@ pip install prefixwise
 prefixwise demo
 ```
 
-`prefixwise demo` needs no key and no network. A scripted agent breaks the cache three ways against a built-in mock provider, each miss is named and priced, and the same agent runs again with the fixes on. About five seconds. Then, on your own traffic, start from what you have:
+`prefixwise demo` needs no key and no network. A scripted agent breaks the cache three ways against a built-in mock provider, each miss is named and priced, and the same agent runs again with the fixes on. About five seconds.
+
+### Diagnose a slow agent run offline (unreleased)
+
+From this checkout in a fresh Python environment, try an [invented OpenTelemetry trace](examples/agent_trace.py).
+No API key, running agent or collector is needed.
+
+```sh
+python -m pip install .
+registry=$(mktemp -d)
+mkdir "$registry/sample"
+python examples/agent_trace.py > "$registry/sample/trace.jsonl"
+prefixwise diagnose --registry "$registry" --app sample
+```
+
+All six tool calls failed. They occupied 180 of the run's 399 seconds (45.1%). The same tool ran six times in a row, so check its errors and the agent's stop condition first. One model call produced 9,000 of 9,300 recorded output tokens (96.8%). Check what the task required before shortening it. **Time occupied isn't time you can necessarily save.** The [cache review](docs/opentelemetry.md#agent-findings) abstains because the trace has no cache evidence.
+
+For your own trace, put its OTLP JSON in a new app directory as `trace.jsonl` instead. Tool names stay hidden unless you add `--show-tool-names` to `diagnose`.
+
+### Start from what you have
 
 | You have | Run |
 |---|---|
@@ -82,6 +101,8 @@ With `--optimize`, same agent and same prompts:
 | Cost of the run | $0.0356 | $0.0250 |
 | Avoidable tokens | 3,375 | 0 |
 
+**Did the work succeed?** Record your verdict with `prefixwise task ID --success` or `--failure`. Run `prefixwise outcomes --ledger prefixwise.db` to see [which tasks and costs are covered](docs/DATA.md#task-outcome-coverage) before comparing cost per success.
+
 ## Results
 
 Every number is from a live run against real models, and each links to its record. The full table is in the [guide](docs/GUIDE.md#results).
@@ -117,6 +138,8 @@ All write the same kind of ledger and print the same report. An import keeps its
 | LiteLLM (also Claude Code through a LiteLLM proxy, and Gemini models through LiteLLM) | `litellm.callbacks = [PrefixwiseCallback()]`, or `callbacks: prefixwise.litellm_callback.prefixwise_callback` in the proxy server's config |
 | Claude Code or Codex on a subscription | `prefixwise import claude-code` / `prefixwise import codex` |
 | A gateway's request log (JSON Lines) | `prefixwise import gateway --path requests.jsonl`: yesterday's traffic, the live proxy's verdicts, nothing changed in production |
+| A gateway's usage or spend log, with no request bodies | the same command: tokens, cache reads and cost by model, session and team; those requests are not judged, so no cause is named |
+| A block-hash trace (JSON Lines) | `prefixwise import gateway --path trace.jsonl --json`: shared leading blocks by request and observed reads, [without writing a ledger](docs/GUIDE.md) |
 | A gateway in Rust, Go or another language | after each answer, send a copy of the call to `prefixwise collect` (`POST /api/v1/copies`; from Rust, the `prefixwise-copy` crate), judged on the side; or, in Rust, the edge crate `prefixwise-edge` in the gateway's own process ([docs/GUIDE.md](docs/GUIDE.md#gateways-in-rust-a-copy-on-the-side-or-the-edge-crate-in-process)) |
 
 ## Identify
@@ -132,7 +155,20 @@ Nineteen causes, each marked as waste or as a legitimate miss. The ones people m
 | `ttl_expired` | The gap since the last turn outlived the cache | A longer TTL, if the reads pay for it |
 | `evicted` | A self-hosted engine dropped the session's blocks | More KV memory, or an offload tier |
 
-Beyond the report: `prefixwise explain --diff a.json b.json` shows what changed between two requests, `prefixwise fixes` ranks fixes by the tokens they would save, and every non-streaming response carries an `X-Prefixwise-Cause` header (for a stream, look the request up by its id). All causes and details: [guide](docs/GUIDE.md#what-it-tells-you).
+Beyond the report: `prefixwise explain --diff a.json b.json` shows what changed between two requests, `prefixwise fixes` ranks fixes by the tokens they would save, `prefixwise inspect traces.jsonl` reads an OpenTelemetry trace file (OTLP JSON) or a ledger export offline ([what it says](docs/opentelemetry.md#reading-a-trace-file-prefixwise-inspect)), and every non-streaming response carries an `X-Prefixwise-Cause` header (for a stream, look the request up by its id). All causes and details: [guide](docs/GUIDE.md#what-it-tells-you).
+
+With an existing private directory `exports`, [save a named snapshot](docs/opentelemetry.md#named-exports):
+
+```sh
+export PREFIXWISE_REGISTRY="$PWD/exports"
+prefixwise export --ledger prefixwise.db --register checkout
+```
+
+`prefixwise observe --app checkout` shows operations, measured latency and cache usage. With a linked OTLP export it also shows where sibling spans overlap. `prefixwise diagnose --app checkout` adds [what to test](docs/opentelemetry.md#execution-and-latency): for example, whether independent embedding calls could be batched. It reviews cache misses separately, so a trace without cache verdicts can still tell you how calls were timed. Both show [recorded grades, process CPU, retry flags and price coverage](docs/opentelemetry.md#recorded-observations) when available. Neither command runs the app.
+
+If you record [generation times](docs/generation.md), compare time to first token with decode on the same calls. [Matching full inputs](docs/repeated.md) can flag requests worth checking for reuse. For separate device context, pass [a saved GPU CSV](docs/accelerator.md) with `--gpu-csv gpu.csv`; it is never attributed to requests.
+
+The [optional `prefixwise optimize` command](docs/GUIDE.md#optional-optimizer-command-unreleased) (unreleased) requires a separately installed, explicitly selected provider. It does not change `prefixwise run --optimize`.
 
 ## Fix
 

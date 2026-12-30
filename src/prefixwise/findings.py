@@ -35,8 +35,8 @@ CAUSE_PLAIN = {
     "below_min_prefix": "the prompt was too short for the provider to cache",
     "breakpoint_misplaced": "the cache breakpoint is missing, after volatile content, or left early while the stable prompt grew past it",
     "ttl_expired": "too long since the previous turn: the cache entry expired",
-    "evicted": "the engine evicted the cached prefix (memory full)",
-    "routing_miss": "nothing changed, but the request reached a machine without the cache",
+    "evicted": "cache eviction",
+    "routing_miss": "routing miss",
     "retry_replay": "an identical request was retried and missed",
     "unknown": "the cause could not be determined",
 }
@@ -533,8 +533,8 @@ def findings(ledger, since: float | None = None, until: float | None = None,
     s = metrics.summary(ledger, **window)
     by_cause = metrics.query(ledger, ["requests", "prompt_tokens", "cached_tokens", "avoidable_tokens",
                                       "avoidable_cost_usd", "requests_wasteful", "missed_tokens",
-                                      "missed_cost_usd", "requests_missed", "requests_missed_priced"],
-                             by="cause", **window)
+                                      "missed_cost_usd", "requests_missed", "requests_missed_priced",
+                                      "placement_confirmed", "placement_inferred"], by="cause", **window)
     waste, expected, unexplained = [], [], []
     avoidable_rows = _avoidable_rows(ledger, since, until)
     for r in by_cause:
@@ -547,6 +547,12 @@ def findings(ledger, since: float | None = None, until: float | None = None,
                 "missed_tokens": r["missed_tokens"], "missed_cost_usd": r["missed_cost_usd"],
                 "requests_missed": r["requests_missed"], "requests_missed_priced": r["requests_missed_priced"],
                 "details": _details(ledger, cause, window)}
+        if cause in ("evicted", "routing_miss"):
+            confirmed, inferred = r["placement_confirmed"], r["placement_inferred"]
+            tiers = {"confirmed": confirmed, "inferred": inferred, "unmarked": r["requests"] - confirmed - inferred}
+            item["evidence_tiers"] = tiers
+            counts = ", ".join(f"{n:,} {tier}" for tier, n in tiers.items() if n)
+            item["what"] += f" ({counts})"
         if cause == "unknown":  # not known to be expected, nor waste
             unexplained.append(item)
         elif r["avoidable_tokens"]:
@@ -609,9 +615,11 @@ def findings(ledger, since: float | None = None, until: float | None = None,
             silent.append(f"{col} {op} ?")
             silent_args.append(val)
     shed_clauses = ["detail = 'shed_under_load'"] + clauses[2:]  # (the window's clauses)
+    bare_clauses = ["detail = 'usage_only'"] + clauses[2:]
     with ledger.reader() as conn:
         not_reported = conn.execute("SELECT COUNT(*) FROM entries WHERE " + " AND ".join(clauses), args).fetchone()[0]
         shed = conn.execute("SELECT COUNT(*) FROM entries WHERE " + " AND ".join(shed_clauses), args[2:]).fetchone()[0]
+        bare = conn.execute("SELECT COUNT(*) FROM entries WHERE " + " AND ".join(bare_clauses), args[2:]).fetchone()[0]
         no_usage = conn.execute("SELECT COUNT(*) FROM entries WHERE " + " AND ".join(silent), silent_args).fetchone()[0]
     errors = metrics.query(ledger, ["requests_failed"], by="error", **window)
     statuses = metrics.query(ledger, ["requests_failed"], by="status", **window)
@@ -643,9 +651,15 @@ def findings(ledger, since: float | None = None, until: float | None = None,
             "cache_not_reported": not_reported,
             **_bad_counts(ledger, since, until),
             "shed_under_load": shed,  # rows an edge did not fingerprint under load: not judged (collector.ingest_shed)
+            # rows from a usage log's lines, which hold no request body: not judged (gateway_import.record_usage_only)
+            **({"usage_only": bare} if bare else {}),
             "unexplained_share": unexplained_share(ledger, since, until),
             "observed_lifetimes": observed_lifetimes(ledger, since, until),
             "tasks": task_costs(ledger, since, until)}
+    if bare and (found["cached_count_missing"] or found["impossible_counts"]):
+        # The stored zero for a missing count is not a measurement. Neither the rate nor the split is known.
+        summary["cache_hit_rate"] = summary["cache_hit_rate_if_fixed"] = None
+        found["bill"] = None
     from .next_step import first_change
     return {"first": first_change(found), **found}
 
@@ -841,17 +855,29 @@ def _starts_with(col: str) -> str:
 
 
 def _not_judged(f: dict) -> int:
-    """The `unknown` rows that are not misses of unknown cause: the server reported no cached tokens, or an edge
-    shed the turn under load."""
-    return (f.get("cache_not_reported") or 0) + (f.get("shed_under_load") or 0)
+    """The `unknown` rows that are not misses of unknown cause: the server reported no cached tokens, an edge
+    shed the turn under load, or the request was logged without its body."""
+    return (f.get("cache_not_reported") or 0) + (f.get("shed_under_load") or 0) + (f.get("usage_only") or 0)
+
+
+def _none_judged(f: dict) -> bool:
+    """Every answered request was logged without its body (`usage_only`): no prompt was seen at all."""
+    s = f["summary"]
+    return bool(f.get("usage_only")) and f["usage_only"] == s["requests"]
 
 
 def no_waste_line(f: dict) -> str:
-    """What the report says when nothing is avoidable, in its three cases, with its expiry note: one sentence for
+    """What the report says when nothing is avoidable, in its cases, with its expiry note: one sentence for
     `prefixwise report` and the HTML page alike. Misses of unknown cause beyond the rows not judged
-    (`_not_judged`: no cached tokens reported, or shed under load) leave waste possible among them."""
+    (`_not_judged`: no cached tokens reported, shed under load, or logged without a request body) leave waste
+    possible among them. Requests logged without a request body had no prompt to find waste in: finding none
+    says nothing about them, so the sentence covers the judged requests only, or says that none was."""
     unexplained = sum(u.get("requests") or 0 for u in f.get("unexplained") or [])
-    if unexplained > _not_judged(f):
+    if _none_judged(f):
+        text = "No request was judged, so avoidable waste was neither found nor ruled out."
+    elif f.get("usage_only"):
+        text = "No avoidable waste found among the requests that were judged."
+    elif unexplained > _not_judged(f):
         text = "No avoidable waste found among the misses whose cause is known."
     elif unexplained:
         text = "No avoidable waste found in the prompts."
@@ -875,14 +901,15 @@ def unexplained_share(ledger, since: float | None = None, until: float | None = 
     request is left out of both sides when it is not known to be a miss at all: the server reports no
     cached-token count, the provider returned no usage, it continues a response this proxy never saw,
     or its session's latest turn was forgotten for the snapshot budget (it may well have been a hit), or an edge
-    shed it under load (not fingerprinted)."""
-    from .classifier import CACHE_NOT_REPORTED, FORGOTTEN_PARENT, SHED_UNDER_LOAD, UNSEEN_PARENT
+    shed it under load (not fingerprinted), or it was logged without its request body (a usage log's line)."""
+    from .classifier import CACHE_NOT_REPORTED, FORGOTTEN_PARENT, NO_REQUEST_BODY, SHED_UNDER_LOAD, UNSEEN_PARENT
     sw = _starts_with("COALESCE(evidence, '')")
-    not_judged = f"(cause = 'unknown' AND (COALESCE(prompt_tokens, 0) <= 0 OR {sw} OR {sw} OR {sw} OR {sw}))"
+    not_judged = f"(cause = 'unknown' AND (COALESCE(prompt_tokens, 0) <= 0 OR {sw} OR {sw} OR {sw} OR {sw} OR {sw}))"
     uncached = "MAX(0, COALESCE(prompt_tokens, 0) - COALESCE(cached_tokens, 0))"
     clauses = ["error IS NULL", "cause IS NOT NULL", "cause != 'none'", f"NOT {not_judged}"]
     args: list = [CACHE_NOT_REPORTED, CACHE_NOT_REPORTED, UNSEEN_PARENT, UNSEEN_PARENT,
-                  FORGOTTEN_PARENT, FORGOTTEN_PARENT, SHED_UNDER_LOAD, SHED_UNDER_LOAD]
+                  FORGOTTEN_PARENT, FORGOTTEN_PARENT, SHED_UNDER_LOAD, SHED_UNDER_LOAD,
+                  NO_REQUEST_BODY, NO_REQUEST_BODY]
     for col, op, val in (("recorded_at", ">=", since), ("recorded_at", "<", until)):
         if val is not None:
             clauses.append(f"{col} {op} ?")
@@ -1067,8 +1094,13 @@ f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {sin
     if shed:
         lines.append(f"Not judged: {_req(shed)} shed under load by the edge (its queue was full, so it kept their "
                      "usage and skipped their fingerprints); their tokens and cost are in the totals above.")
-    if f["unexplained"] and sum(u["requests"] for u in f["unexplained"]) > blind + shed:
-        n = sum(u["requests"] for u in f["unexplained"]) - blind - shed
+    bare = f.get("usage_only") or 0
+    if bare:
+        lines.append(f"Not judged: {_req(bare)} logged without a request body (a usage log): their tokens, cache "
+                     "reads and cost are in the totals above, and nothing of their prompts was compared. A cause "
+                     "needs the request body.")
+    if f["unexplained"] and sum(u["requests"] for u in f["unexplained"]) > blind + shed + bare:
+        n = sum(u["requests"] for u in f["unexplained"]) - blind - shed - bare
         share = f.get("unexplained_share")
         if share:
             n = share["requests"]
@@ -1245,6 +1277,8 @@ def render_share(f: dict, since_label: str | None = None) -> str:
     notes = []
     if s["requests_priced"] and s["requests_priced"] < s["requests"]:
         notes.append(f"{s['requests_priced']} of {s['requests']} requests priced")
+    if f.get("usage_only") and s["cache_hit_rate"] is None and s["requests_priced"]:
+        notes.append("estimate with incomplete or inconsistent cache counts")
     if f.get("approximate_prices"):
         notes.append("priced at a related model's rate: " + ", ".join(f"{m} as {k}" for m, k in f["approximate_prices"]))
     ended = f.get("expired_prices") or []
@@ -1267,6 +1301,10 @@ def render_share(f: dict, since_label: str | None = None) -> str:
         lines.append(f"top cause: {w['what']} ({_req(w['requests'])})")
         if w.get("fix"):
             lines.append(f"fix: {w['fix']}")
+    elif _none_judged(f):
+        lines.append("no request was judged: avoidable waste neither found nor ruled out")
+    elif f.get("usage_only"):
+        lines.append("no avoidable waste among the requests that were judged")
     elif f["unexplained"] and sum(u["requests"] for u in f["unexplained"]) > _not_judged(f):
         lines.append("no avoidable waste among the misses whose cause is known")
     elif f["unexplained"]:
@@ -1280,6 +1318,8 @@ def render_share(f: dict, since_label: str | None = None) -> str:
         lines.append("this server does not report cached tokens: the share served from cache is not known")
     if f.get("shed_under_load"):
         lines.append(f"not judged: {_req(f['shed_under_load'])} shed under load by the edge")
+    if f.get("usage_only"):
+        lines.append(f"not judged: {_req(f['usage_only'])} logged without a request body")
     unread = f.get("unread_writes") or []
     if unread:
         tok = sum(u["tokens"] or 0 for u in unread)

@@ -102,7 +102,8 @@ def _summary(f: dict) -> str:
                    f"{_int(s['requests_failed'])} failed" if s.get("requests_failed") else ""),
              _tile("Cache hit rate", pair[0] if pair else ("-" if hit is None else share_pct(hit, 1)),
                    f"{'up to ' if bound.get('requests') else ''}{pair[1]} with the fixes below" if pair else ""),
-             _tile("Prompt tokens", _int(s.get("prompt_tokens")), f"{_int(s.get('cached_tokens'))} read from the cache"),
+             _tile("Prompt tokens", _int(s.get("prompt_tokens")), "cache reads unknown" if f.get("usage_only") and hit is None
+                   else f"{_int(s.get('cached_tokens'))} read from the cache"),
              _tile("Avoidable tokens", ("at most " if whole else "") + _int(s.get("avoidable_tokens")),
                    f"{(s.get('avoidable_share') or 0):.1%} of prompt tokens"
                    if s.get("avoidable_share") is not None else "")]
@@ -304,14 +305,15 @@ def _session_section(sessions: list[tuple[dict, list[dict]]]) -> str:
            "<code>prefixwise report --session ID</code>.</p>"]
     for row, turns in sessions:
         shown = turns[:MAX_TURNS]
+        missing = {t["turn"] for t in turns if t.get("detail") == "usage_only" and t.get("hit_rate") is None}
         out.append(f'<details open><summary><code>{_e(row["session_id"])}</code> {_n(row.get("requests"), "request")}, '
-                   f'{_pct((row.get("cached_tokens") or 0) / row["prompt_tokens"]) if row.get("prompt_tokens") else "-"} '
+                   f'{_pct((row.get("cached_tokens") or 0) / row["prompt_tokens"]) if row.get("prompt_tokens") and not missing else "-"} '
                    f'from the cache, {_int(row.get("avoidable_tokens"))} avoidable tokens'
                    + (f', {_usd(row.get("avoidable_cost"))} avoidable' if row.get("priced_requests") else "")
                    + '</summary><div class="scroll"><table><thead><tr><th class="n">turn</th><th class="n">prompt</th>'
                    '<th class="n">cached</th><th class="n">hit</th><th>cause</th><th>first changed</th>'
                    '<th class="n">avoidable</th><th class="n">cost</th></tr></thead><tbody>')
-        out += [_turn_row(t, (t.get("evidence") or "").startswith(CACHE_NOT_REPORTED)) for t in shown]
+        out += [_turn_row(t, t["turn"] in missing or (t.get("evidence") or "").startswith(CACHE_NOT_REPORTED)) for t in shown]
         out.append("</tbody></table></div>")
         if len(turns) > len(shown):
             out.append(f'<p class="muted">First {len(shown)} of {len(turns)} turns.</p>')

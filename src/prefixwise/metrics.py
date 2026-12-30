@@ -14,9 +14,12 @@ Rules:
 
 from __future__ import annotations
 
+import math
+import sys
 from dataclasses import asdict, dataclass
 
 OK = "error IS NULL"
+PLACEMENT = f"{OK} AND cause IN ('routing_miss', 'evicted')"
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,10 @@ CATALOG: tuple[Metric, ...] = (
     Metric("avoidable_share", "1", "avoidable_tokens / prompt_tokens.", ratio=("avoidable_tokens", "prompt_tokens")),
     Metric("requests_wasteful", "{request}", "Requests whose miss was waste (legit = false).",
            f"SUM(CASE WHEN {OK} AND legit = 0 THEN 1 ELSE 0 END)"),
+    Metric("placement_confirmed", "{request}", "Routing misses or evictions marked confirmed by engine events.",
+           f"COUNT(CASE WHEN {PLACEMENT} AND evidence GLOB 'confirmed:*' THEN 1 END)"),
+    Metric("placement_inferred", "{request}", "Routing misses or evictions marked inferred by the classifier.",
+           f"COUNT(CASE WHEN {PLACEMENT} AND evidence GLOB 'inferred:*' THEN 1 END)"),
     Metric("requests_priced", "{request}", "Requests with a known price; the dollar metrics cover these only.",
            f"SUM(CASE WHEN {OK} AND cost IS NOT NULL THEN 1 ELSE 0 END)"),
     Metric("cost_usd", "USD", "Dollars for priced requests.", f"SUM(CASE WHEN {OK} THEN cost END)"),
@@ -179,6 +186,77 @@ def _interpolate(got: dict | None, q: float) -> float | None:
     return None if a is None else a + (b - a) * (pos - int(pos))
 
 
+# Same ledger-wide task identity for the resolved subset and the coverage audit.
+_TASK_COUNTS = """COUNT(DISTINCT CASE WHEN t.success = 1 THEN t.task_id END),
+                  COUNT(DISTINCT t.task_id)"""
+_TASK_COST = f"CASE WHEN cost BETWEEN 0 AND {sys.float_info.max} THEN cost END"
+
+
+def _cost_per_success(cost, successful, priced, requests):
+    if not successful or priced != requests:
+        return None
+    # query() counts only verdicts: an empty set costs zero, a missing sum does not.
+    if requests == 0:
+        return 0.0
+    return cost / successful if cost is not None and math.isfinite(cost) else None
+
+
+def outcomes(ledger, since: float | None = None, until: float | None = None) -> dict:
+    """Audit the whole selection, not just the resolved subset in query().
+
+    Read coverage and cost in one SQLite snapshot even while outcomes are being set.
+    Count a task once across sessions and providers. A failed call may still have
+    been billed, so unlike a failed task it prevents a whole-selection estimate.
+    """
+    if any(v is not None and not math.isfinite(v) for v in (since, until)):
+        raise ValueError("time bounds must be finite")
+    if since is not None and until is not None and since >= until:
+        raise ValueError("--since must be earlier than --until")
+    where, args = _where(None, since, until)
+    # Inspect all rows for each ID, including errors and undated historical entries.
+    # Group the actual owner tuple (including NULLs), not concatenated labels.
+    inside = where.removeprefix(" WHERE ") or "1"
+    names = ("requests_all", "requests_failed", "requests_priced", "cost_usd")
+    sums = ", ".join(BY_NAME[name].sql for name in names)
+    with ledger.reader() as conn:
+        successful, resolved, total, split, mixed, unassigned, calls, failed, priced, cost = conn.execute(
+            f"""WITH owners AS (
+                    SELECT task_id, MIN(CASE WHEN {inside} THEN 1 ELSE 0 END) AS inside
+                    FROM entries WHERE task_id IS NOT NULL AND task_id != ''
+                    GROUP BY task_id, org, team, project
+                ), scope AS (
+                    SELECT task_id, MIN(inside) AS whole, COUNT(*) AS owners FROM owners GROUP BY task_id
+                )
+                SELECT {_TASK_COUNTS}, COUNT(DISTINCT e.task_id),
+                       COUNT(DISTINCT CASE WHEN s.whole = 0 THEN e.task_id END),
+                       COUNT(DISTINCT CASE WHEN s.owners > 1 THEN e.task_id END),
+                       COUNT(*) - COUNT(e.task_id), {sums}
+                FROM (SELECT NULLIF(task_id, '') AS task_id, error,
+                             {_TASK_COST} AS cost
+                      FROM entries{where}) e
+                LEFT JOIN scope s ON s.task_id = e.task_id
+                LEFT JOIN tasks t ON t.task_id = e.task_id AND t.success IN (0, 1)""",
+            args + args).fetchone()
+    failed, priced = failed or 0, priced or 0
+    result = {"since": since, "until": until, "tasks_total": total, "tasks_resolved": resolved,
+              "tasks_successful": successful, "tasks_failed": resolved - successful,
+              "tasks_unresolved": total - resolved, "tasks_cut": split, "tasks_mixed_scope": mixed,
+              "requests_all": calls, "requests_failed": failed, "requests_unassigned": unassigned,
+              "requests_priced": priced, "requests_unpriced": calls - failed - priced}
+    blockers = [key for key in ("tasks_unresolved", "tasks_cut", "tasks_mixed_scope", "requests_unassigned",
+                                "requests_failed", "requests_unpriced") if result[key]]
+    if not successful:
+        blockers.append("no_success")
+    # SQLite may return NULL or infinity for an overflowing SUM.
+    if priced and (cost is None or not math.isfinite(cost)):
+        cost = None
+        blockers.append("cost_overflow")
+    result["priced_cost_usd"] = cost
+    result["blockers"] = blockers
+    result["cost_per_successful_task_usd"] = None if blockers else _cost_per_success(cost, successful, priced, calls)
+    return result
+
+
 def query(ledger, metrics=None, by: str | None = None, filters: dict | None = None,
           since: float | None = None, until: float | None = None, order: str | None = None,
           limit: int | None = None) -> list[dict]:
@@ -214,17 +292,15 @@ def query(ledger, metrics=None, by: str | None = None, filters: dict | None = No
             # cost come from the requests that got a verdict.
             for k, tok, ok, resolved, n_req, priced, cost in conn.execute(
                     f"""SELECT e.k, SUM(CASE WHEN e.ok THEN e.prompt_tokens + COALESCE(e.completion_tokens, 0) END),
-                               COUNT(DISTINCT CASE WHEN t.success = 1 THEN t.task_id END),
-                               COUNT(DISTINCT t.task_id), SUM(e.ok),
+                               {_TASK_COUNTS}, SUM(e.ok),
                                SUM(CASE WHEN e.ok AND e.cost IS NOT NULL THEN 1 ELSE 0 END),
                                SUM(CASE WHEN e.ok THEN e.cost END)
-                        FROM (SELECT {key} AS k, prompt_tokens, completion_tokens, cost, task_id,
+                        FROM (SELECT {key} AS k, prompt_tokens, completion_tokens, {_TASK_COST} AS cost, task_id,
                                      ({OK}) AS ok FROM entries{where}) e
                         JOIN tasks t ON e.task_id = t.task_id GROUP BY e.k""", args):
                 task_rows[k] = {"tasks_resolved": resolved, "tasks_successful": ok,
                                 "tokens_per_successful_task": ((tok or 0) / ok) if ok else None,
-                                "cost_per_successful_task_usd": ((cost or 0) / ok) if ok and priced == n_req
-                                else None}
+                                "cost_per_successful_task_usd": _cost_per_success(cost, ok, priced, n_req)}
         samples: dict = {}
         for col, q in {BY_NAME[n].percentile for n in needed if BY_NAME[n].percentile}:
             # Exact, interpolated percentiles computed inside SQLite (window functions):
@@ -253,6 +329,8 @@ def query(ledger, metrics=None, by: str | None = None, filters: dict | None = No
                 row[n] = task_rows.get(k, {}).get(n, 0 if n.startswith("tasks_") else None)
             else:
                 row[n] = vals.get(n)
+            if isinstance(row[n], float) and not math.isfinite(row[n]):
+                row[n] = None
         out.append(row)
     if order:
         desc, field = order.startswith("-"), order.lstrip("-")

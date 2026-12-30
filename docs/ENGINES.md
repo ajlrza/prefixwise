@@ -227,8 +227,9 @@ prefixwise serve --upstream http://router:8080 --engine vllm \
     not have it), and the cache that served the previous turn still holds **that same block**
     (same hash: vLLM's block hashes are comparable across replicas of one model by default):
     **`routing_miss`, confirmed** ("served by rank 1,
-    while rank 0 ... still held the prefix"). The prefix was cached, on the other replica; route
-    each session to one cache (the routers' session affinity: `x-session-id` for llm-d, the SGLang
+    while rank 0 ... still held the block where this read stopped"). Earlier blocks can already
+    be gone. This does not show how much the other replica would have served. Test session
+    affinity under load before changing routing (the routers' session keys: `x-session-id` for llm-d, the SGLang
     router and AIBrix, `x-dynamo-session-id` for Dynamo, `--session-key` for production-stack);
   - anything else: no engine claim (`unknown`, saying that an eviction and a request sent to
     another cache look the same). That covers a request no cache reported (shorter than a block),
@@ -269,6 +270,29 @@ prefixwise serve --upstream http://router:8080 --engine vllm \
   sidecars, the other 7 `unknown`, none wrong).
 - One subscriber thread per cache; `/metrics` sums their counters, and `GET /engine` lists each
   cache. A hit adds no wait; otherwise all streams share one catch-up deadline.
+
+### A partial hit in an offline vLLM replay
+
+The join leaves hits alone. In a **complete, ordered replay** you can also ask whether the
+previous cache still held more of the same prompt than this turn read. With a fixed, offline
+`EngineFleet`, call `request_sent` for each turn, feed its events through each source's `handle`,
+then inspect the turn just before `request_done`:
+
+```python
+match = fleet.partial_route(token, cached_tokens=64, prompt_tokens=128, complete_ordered_replay=True)
+verdict = fleet.request_done(token, 64, 128)
+```
+
+Suppose B read four 16-token blocks and A, which served the previous turn, still held the first
+six matching blocks. The result is `PartialRoute(previous='A', served='B', read_tokens=64,
+extra_prefix_tokens=32)`. This counts a continuous prefix on the GPU, leaving the last input
+token to run. It does not say what another route would have read or saved. The verdict stays a hit.
+
+Only set the flag if all caches use the same model, comparable hashes and one fixed block size,
+every turn reports every full prompt block once (no generated blocks), and all events have been
+replayed in order with no gaps or concurrent updates. The fleet cannot establish this from the
+events alone. The method returns `None` without that assurance, on live or dynamic fleets, on
+ambiguous reports, or when it cannot show a longer prefix. It never waits for a stream.
 
 ## SGLang with several data-parallel ranks
 

@@ -72,7 +72,7 @@ Added (observed today, previously dropped):
 | `cache_write_12h_tokens` (schema 16) | of `cache_write_tokens`, those OpenAI's usage reports as written with 12-hour retention (`cache_write_tokens_details.ttl_12h_tokens`, under `input_tokens_details` on the Responses API, or `prompt_tokens_details` from a compatible server or LiteLLM); the 30-minute part is `cache_write_tokens` less this. What the 12-hour writes were priced as, so a reader can tell how long a write lives without working it back from `cost_cache_write` (which is exact only at the rates it was priced with). Empty when the usage gives no split, which is not the same as 0 (a split with no 12-hour writes): OpenAI's Chat Completions usage, LiteLLM 1.108 on the Responses API, `import codex` (Codex's session logs keep only the total, `cache_write_input_tokens`), Anthropic and Gemini rows, and older rows |
 | `lifetime_evidence` (schema 8) | on a provider that states no cache lifetime: 1 when this turn's unchanged prefix was still read after its idle gap, 0 when it came back short (under half, and not explained by a changed cache key); empty otherwise. What the observed cache lifetime per model is learned from (`prefixwise report`) |
 | `cost_cache_read`, `cost_input`, `cost_cache_write`, `cost_output` (schema 7) | the request's cost split by what it paid for: tokens read from the cache, new uncached input, cache writes, output. They sum to `cost`; empty when unpriced, and on rows written before schema 7. The report's "Where the bill went" line, and the share that re-reads context already cached (a floor a better hit rate does not lower) |
-| `detail` (schema 4) | the why behind the cause, where the evidence allows: `ttl_shortened`, `lookback_exceeded`, `markers_ignored`, `sent_before_cache_written`, `shared_prefix_not_reused`, `thinking_stripped`, `cache_key_changed`, `host_restored`, `output_rerendered`, `session_header_dropped`, `volatile_prefix_at_start`, `wait_tool_added`, `wait_outlasted_cache` (`prefixwise.details`), `whitespace_only` and `read_step_inferred` (`prefixwise.classifier`, from the blocks alone and from the smallest read seen) and `provider_switched` (`prefixwise.collector`, from the model each response names); `shed_under_load` on a turn an edge did not fingerprint because its queue was full (cause `unknown`, its tokens and cost kept, the shedding rate in its evidence; left out of the unexplained share); a dimension and filter in `/api/v1` |
+| `detail` (schema 4) | the why behind the cause, where the evidence allows: `ttl_shortened`, `lookback_exceeded`, `markers_ignored`, `sent_before_cache_written`, `shared_prefix_not_reused`, `thinking_stripped`, `cache_key_changed`, `host_restored`, `output_rerendered`, `session_header_dropped`, `volatile_prefix_at_start`, `wait_tool_added`, `wait_outlasted_cache` (`prefixwise.details`), `whitespace_only` and `read_step_inferred` (`prefixwise.classifier`, from the blocks alone and from the smallest read seen) and `provider_switched` (`prefixwise.collector`, from the model each response names); `shed_under_load` on a turn an edge did not fingerprint because its queue was full (cause `unknown`, its tokens and cost kept, the shedding rate in its evidence; left out of the unexplained share); `usage_only` on a request `import gateway` read from a usage log's line, which holds no request body (cause `unknown`, its tokens and cost kept, what the usage shows in its evidence; not judged, and left out of the unexplained share); a dimension and filter in `/api/v1` |
 
 ## Metrics (v1 catalog)
 
@@ -80,6 +80,10 @@ Defined once in `prefixwise.metrics`, groupable by cause, detail, session, agent
 task, api, status, error, divergence, waited_on, team, org, project, edge, day/hour:
 
 - requests, failed requests, error rate
+- `placement_confirmed` and `placement_inferred`: successful `routing_miss` and `evicted` requests
+  whose evidence starts with `confirmed:` or `inferred:`, respectively. Group by `cause` to see each
+  separately. In `report --json` these findings include `evidence_tiers` with `confirmed`, `inferred`
+  and `unmarked` counts. Missing or unrecognized tags count as unmarked, not as confirmation.
 - prompt, cached, uncached, cache-write, completion tokens
 - cache hit rate = cached / prompt
 - avoidable tokens, avoidable share = avoidable / prompt
@@ -91,6 +95,40 @@ task, api, status, error, divergence, waited_on, team, org, project, edge, day/h
 - latency p50/p95, Prefixwise overhead p50/p95 (requests with a verdict; exact, computed in
   SQLite, so a query never loads a whole column)
 - native agreement (where a provider gives its own reason)
+
+## Task outcome coverage
+
+Use the original SQLite ledger, not an export of requests. Give every call for one unit of work the same
+`X-Prefixwise-Task-Id`, unique across the ledger. Record whether the work met **your** acceptance criterion
+(for example, whether a fix passed its tests). A model grade, successful HTTP response or cache hit is not
+that outcome. For two IDs already in the ledger:
+
+```sh
+prefixwise task fix-1 --success --ledger work.db
+prefixwise task fix-2 --failure --ledger work.db
+prefixwise outcomes --ledger work.db --json
+```
+
+If those tasks account for all calls and cost $0.30 and $0.20 respectively, the estimate is **$0.50 per
+successful task**, not $0.30. Unlike `report`'s resolved subset, `outcomes` checks the entire selection.
+It returns only aggregates, also available as `prefixwise.metrics.outcomes(ledger, since=None, until=None)`.
+
+- `tasks_total` counts distinct nonempty IDs with selected requests, once across sessions and providers.
+  `tasks_resolved` = `tasks_successful` + `tasks_failed`; the rest are `tasks_unresolved`. These count **current
+  ledger labels**, not independently verified results. Re-recording replaces a label. An outcome without a
+  selected request does not count. IDs spanning different (org, team, project) tuples, including missing
+  labels, count once in `tasks_mixed_scope`: their actual business outcomes are indeterminate. Reuse within
+  one tuple cannot be detected.
+- `--since` (inclusive) and `--until` (exclusive) select requests by recording time, not when an outcome was
+  set. Use Unix seconds or a duration back from now such as `24h`. JSON reports bounds in seconds or `null`.
+  `tasks_cut` counts selected IDs with any other request outside the window, even an error or undated row.
+- `requests_all` = `requests_priced` + `requests_unpriced` + `requests_failed`. Failed calls have no verdict;
+  even if they carry usage they may have been billed differently. `requests_unassigned` overlaps those counts.
+  `priced_cost_usd` sums only finite, nonnegative costs recorded on verdicts, including failed tasks. It is
+  `null` without such prices or on overflow. This is a price estimate, not a bill.
+- `cost_per_successful_task_usd` divides that sum by `tasks_successful` only with an empty `blockers` list.
+  Otherwise it is `null`: look for unresolved, cut or mixed-scope IDs, unassigned, failed or unpriced calls,
+  `no_success` or `cost_overflow`. Even complete coverage cannot detect missing or pruned requests.
 
 ## Interfaces
 
