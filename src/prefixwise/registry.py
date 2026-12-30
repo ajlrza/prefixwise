@@ -131,6 +131,21 @@ def app_report(registry: str | os.PathLike, app: str, view: str = "observe", *,
     if show_tool_names and view != "diagnose":
         raise TraceFileError("--show-tool-names requires diagnose")
     loaded = _load(registry, app, show_tool_names=show_tool_names)
+    return _report(loaded, app, view, gpu_csv)
+
+
+def diagnose_file(path: str | os.PathLike, *, gpu_csv: str | os.PathLike | None = None,
+                  show_tool_names: bool = False) -> dict:
+    """Diagnose one finished export without registering it or disclosing its path."""
+    try:
+        raw = trace._read_regular(path)
+    except (AttributeError, OSError, ValueError):
+        raise TraceFileError("expected a finished regular trace file without links") from None
+    loaded = trace.load_bytes(raw, show_tool_names=show_tool_names)
+    return _report(loaded, "file", "diagnose", gpu_csv)
+
+
+def _report(loaded, app, view, gpu_csv):
     review, usage = trace.review_with_usage(loaded)
     graph = trace.graph(loaded)
     requests = review["requests"]

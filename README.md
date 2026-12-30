@@ -33,15 +33,13 @@ No API key, running agent or collector is needed.
 
 ```sh
 python -m pip install .
-registry=$(mktemp -d)
-mkdir "$registry/sample"
-python examples/agent_trace.py > "$registry/sample/trace.jsonl"
-prefixwise diagnose --registry "$registry" --app sample
+python examples/agent_trace.py > agent-trace.json
+prefixwise diagnose agent-trace.json
 ```
 
 All six tool calls failed. They occupied 180 of the run's 399 seconds (45.1%). The same tool ran six times in a row, so check its errors and the agent's stop condition first. One model call produced 9,000 of 9,300 recorded output tokens (96.8%). Check what the task required before shortening it. **Time occupied isn't time you can necessarily save.** The [cache review](docs/opentelemetry.md#agent-findings) abstains because the trace has no cache evidence.
 
-For your own trace, put its OTLP JSON in a new app directory as `trace.jsonl` instead. Tool names stay hidden unless you add `--show-tool-names` to `diagnose`.
+Already have a trace? Run `prefixwise diagnose --file PATH` on [OTLP JSON or a Prefixwise ledger export](docs/opentelemetry.md#diagnose-a-trace-file). No registry or renaming needed. Tool names stay hidden unless you add `--show-tool-names`.
 
 ### Start from what you have
 
